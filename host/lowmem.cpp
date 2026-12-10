@@ -80,6 +80,11 @@ extern "C" void * HostLowHeapAlloc(SIZE_T bytes, void ** heap) {
 		AcquireSRWLockExclusive(&s_heapLock);
 		if (s_heapCount == count) {
 			void * base = count < HEAPS ? HostLowAlloc(nullptr, HEAP_BYTES, MEM_RESERVE, PAGE_READWRITE) : nullptr;
+			// Wine's RtlCreateHeap writes the heap header to a caller-supplied base without committing it first.
+			if (base && !VirtualAlloc(base, 1 << 16, MEM_COMMIT, PAGE_READWRITE)) {
+				VirtualFree(base, 0, MEM_RELEASE);
+				base = nullptr;
+			}
 			void * made = base ? RtlCreateHeap(0, base, HEAP_BYTES, 1 << 16, nullptr, nullptr) : nullptr;
 			if (!made) {
 				if (base) VirtualFree(base, 0, MEM_RELEASE);
