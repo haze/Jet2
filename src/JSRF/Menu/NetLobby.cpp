@@ -65,6 +65,7 @@ void HostNetWorld(void) {
 	static const short special[][2] = { { 384, 396 }, { 416, 428 }, { 450, 479 }, { 499, 502 } };
 	g_SaveData.Reset();
 	NetGraffitiReset();
+	g_SaveData.SetMusicShuffle(2);
 	g_SaveData.m_SaveData.m_dwReturnChapterNo = 9;
 	for (int c = ePLAYERCHARID_BEAT; c <= ePLAYERCHARID_ZEROBEAT; c++) g_SaveData.UnlockCharacter((ePLAYERCHARID)c);
 	for (int r = 0; r < 3; r++)

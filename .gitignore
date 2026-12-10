@@ -1,6 +1,7 @@
 build/
 boundary.txt
 .local/
+.direnv/
 __pycache__/
 # what the build and the game write to the root, as in a release
 /Jet2.exe
@@ -8,6 +9,7 @@ __pycache__/
 /Jet2
 /Jet2_cover
 /Jet2_bounds
+/jsrf
 /launcher.exe
 /launcher
 /jsrf*.exe
@@ -27,6 +29,8 @@ __pycache__/
 texdump/
 /hd/
 /dxcompiler.dll
+/libdxcompiler.so
+/libdxcompiler.dylib
 /logs/
 /dxil.dll
 /android.apk

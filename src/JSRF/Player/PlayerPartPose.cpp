@@ -7,8 +7,535 @@ The object after PlayerPartSettings: the order the compiler emits PlayerPartSett
 #include "../Stage/CStageRegions.hpp"
 #include "../Files/Files.hpp"
 #include "../Core/KeyframeAnimation.hpp"
+#include <math.h>
 #include "PlayerTick.hpp"
+#include "../Core/CustomCharacters.hpp"
 #include "../Effect/ClothGrid_MAYBE.hpp"
+
+#if JET2_MOD_CHARACTERS
+struct CustomSpringState {
+	CPlayer *                owner;
+	const CustomSpringFile * def;
+	PlayerModel *            models[CUSTOM_SPRING_MAX_GROUPS];
+	float                    pos[CUSTOM_SPRING_MAX_GROUPS][CUSTOM_SPRING_MAX_BONES][3];
+	float                    prevPos[CUSTOM_SPRING_MAX_GROUPS][CUSTOM_SPRING_MAX_BONES][3];
+	float                    skinMat[CUSTOM_SPRING_MAX_GROUPS][CUSTOM_SPRING_MAX_BONES][16];
+	BOOL                     initialized;
+};
+
+static CustomSpringState s_customSprings[8];
+
+static CustomSpringState * FindSpringState(CPlayer * owner, BOOL create) {
+	CustomSpringState * empty = NULL;
+	for (int i = 0; i < 8; i++) {
+		if (s_customSprings[i].owner == owner) return &s_customSprings[i];
+		if (empty == NULL && s_customSprings[i].owner == NULL) empty = &s_customSprings[i];
+	}
+	if (create && empty != NULL) {
+		memset(empty, 0, sizeof(*empty));
+		empty->owner = owner;
+		return empty;
+	}
+	return NULL;
+}
+
+static void MulPointRowMajor(const float m[16], const float p[3], float out[3]) {
+	out[0] = p[0] * m[0] + p[1] * m[4] + p[2] * m[8]  + m[12];
+	out[1] = p[0] * m[1] + p[1] * m[5] + p[2] * m[9]  + m[13];
+	out[2] = p[0] * m[2] + p[1] * m[6] + p[2] * m[10] + m[14];
+}
+
+static void MulDirRowMajor(const float m[16], const float v[3], float out[3]) {
+	out[0] = v[0] * m[0] + v[1] * m[4] + v[2] * m[8];
+	out[1] = v[0] * m[1] + v[1] * m[5] + v[2] * m[9];
+	out[2] = v[0] * m[2] + v[1] * m[6] + v[2] * m[10];
+}
+
+static void Normalize3(float v[3]) {
+	float l = (float)sqrt((double)(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]));
+	if (l > 1e-6f) { v[0] /= l; v[1] /= l; v[2] /= l; }
+	else { v[0] = 0.0f; v[1] = -1.0f; v[2] = 0.0f; }
+}
+
+// Builds 3x3 rotation R (stored as R[row][col]) rotating unit vector u onto unit vector v.
+static void RotBetween3(const float u[3], const float v[3], float R[3][3]) {
+	float dot = u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+	if (dot > 0.9999f) {
+		R[0][0] = 1; R[0][1] = 0; R[0][2] = 0;
+		R[1][0] = 0; R[1][1] = 1; R[1][2] = 0;
+		R[2][0] = 0; R[2][1] = 0; R[2][2] = 1;
+		return;
+	}
+	float cx = u[1] * v[2] - u[2] * v[1];
+	float cy = u[2] * v[0] - u[0] * v[2];
+	float cz = u[0] * v[1] - u[1] * v[0];
+	float s = (float)sqrt((double)(cx * cx + cy * cy + cz * cz));
+	if (s < 1e-5f) {
+		// 180-degree flip: pick an arbitrary perpendicular axis
+		float ax[3] = { 1.0f, 0.0f, 0.0f };
+		if (fabsf(u[0]) > 0.9f) { ax[0] = 0.0f; ax[1] = 0.0f; ax[2] = 1.0f; }
+		cx = u[1] * ax[2] - u[2] * ax[1];
+		cy = u[2] * ax[0] - u[0] * ax[2];
+		cz = u[0] * ax[1] - u[1] * ax[0];
+		s = (float)sqrt((double)(cx * cx + cy * cy + cz * cz));
+		float kx = cx / s, ky = cy / s, kz = cz / s;
+		R[0][0] = 2*kx*kx - 1; R[0][1] = 2*kx*ky;     R[0][2] = 2*kx*kz;
+		R[1][0] = 2*ky*kx;     R[1][1] = 2*ky*ky - 1; R[1][2] = 2*ky*kz;
+		R[2][0] = 2*kz*kx;     R[2][1] = 2*kz*ky;     R[2][2] = 2*kz*kz - 1;
+		return;
+	}
+	float kx = cx / s, ky = cy / s, kz = cz / s;
+	float c = dot;
+	float t = 1.0f - c;
+	R[0][0] = t*kx*kx + c;    R[0][1] = t*kx*ky - s*kz; R[0][2] = t*kx*kz + s*ky;
+	R[1][0] = t*kx*ky + s*kz; R[1][1] = t*ky*ky + c;    R[1][2] = t*ky*kz - s*kx;
+	R[2][0] = t*kx*kz - s*ky; R[2][1] = t*ky*kz + s*kx; R[2][2] = t*kz*kz + c;
+}
+
+static void PushOutSphere(float p[3], const float c[3], float r) {
+	float dx = p[0] - c[0], dy = p[1] - c[1], dz = p[2] - c[2];
+	float d2 = dx * dx + dy * dy + dz * dz;
+	if (d2 > 1e-6f && d2 < r * r) {
+		float d = (float)sqrt((double)d2);
+		float k = r / d;
+		p[0] = c[0] + dx * k;
+		p[1] = c[1] + dy * k;
+		p[2] = c[2] + dz * k;
+	}
+}
+
+static void PushOutCapsule(float p[3], const float a[3], const float b[3], float r) {
+	float ab[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+	float ap[3] = { p[0] - a[0], p[1] - a[1], p[2] - a[2] };
+	float abLen2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+	float t = 0.0f;
+	if (abLen2 > 1e-6f) {
+		t = (ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / abLen2;
+		if (t < 0.0f) t = 0.0f;
+		else if (t > 1.0f) t = 1.0f;
+	}
+	float closest[3] = { a[0] + ab[0] * t, a[1] + ab[1] * t, a[2] + ab[2] * t };
+	PushOutSphere(p, closest, r);
+}
+
+// Tapered directional capsule collider for skirts/coats: always pushes out along `outDir` when a
+// cloth panel drifts across the thigh centerline (so front skirt panels can never slip behind a
+// forward-swinging thigh and get trapped behind the leg).
+static void PushOutCapsuleDirectional(
+	float p[3], const float a[3], const float b[3],
+	float rA, float rB, const float outDir[3], BOOL keepOnOutSide
+) {
+	float ab[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+	float ap[3] = { p[0] - a[0], p[1] - a[1], p[2] - a[2] };
+	float abLen2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+	float t = 0.0f;
+	if (abLen2 > 1e-6f) {
+		t = (ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / abLen2;
+		if (t < 0.0f) t = 0.0f;
+		else if (t > 1.0f) t = 1.0f;
+	}
+	float closest[3] = { a[0] + ab[0] * t, a[1] + ab[1] * t, a[2] + ab[2] * t };
+	float r = rA + (rB - rA) * t;
+	float dx = p[0] - closest[0];
+	float dy = p[1] - closest[1];
+	float dz = p[2] - closest[2];
+	float d2 = dx * dx + dy * dy + dz * dz;
+	float proj = dx * outDir[0] + dy * outDir[1] + dz * outDir[2];
+	if (d2 < r * r) {
+		float d = (float)sqrt((double)d2);
+		if (d < 1e-5f || proj < 0.35f * d) {
+			p[0] = closest[0] + outDir[0] * r;
+			p[1] = closest[1] + outDir[1] * r;
+			p[2] = closest[2] + outDir[2] * r;
+		} else {
+			float k = r / d;
+			p[0] = closest[0] + dx * k;
+			p[1] = closest[1] + dy * k;
+			p[2] = closest[2] + dz * k;
+		}
+	} else if (keepOnOutSide && t > 0.01f && t < 0.99f && proj < r) {
+		// Panel slipped completely behind a fast-swinging thigh: snap it back to the outer face.
+		float perp2 = d2 - proj * proj;
+		float band = r * 1.15f;
+		if (perp2 < band * band) {
+			float pushOut = r - proj;
+			p[0] += outDir[0] * pushOut;
+			p[1] += outDir[1] * pushOut;
+			p[2] += outDir[2] * pushOut;
+		}
+	}
+}
+
+static void AttachCustomSprings(CPlayer * player, UINT charId) {
+	const CustomSpringFile * def = HostCustomCharSprings((int)charId);
+	if (def == NULL || def->groupCount == 0) return;
+	CustomSpringState * st = FindSpringState(player, TRUE);
+	if (st == NULL) return;
+	st->def = def;
+	st->initialized = FALSE;
+	for (UINT g = 0; g < def->groupCount && g < CUSTOM_SPRING_MAX_GROUPS; g++) {
+		st->models[g] = (PlayerModel *)FileGet(eFILETYPE_CURRENT_PLAYER, charId, 3, g);
+	}
+}
+
+void FreeCustomSprings(CPlayer * player) {
+	CustomSpringState * st = FindSpringState(player, FALSE);
+	if (st != NULL) memset(st, 0, sizeof(*st));
+}
+
+static void StepCustomSprings(CPlayer * player, float step) {
+	CustomSpringState * st = FindSpringState(player, FALSE);
+	if (st == NULL || st->def == NULL || player->currentPlayerFiles[0] == NULL) return;
+	PlayerModel * body = player->currentPlayerFiles[0];
+	float cs = HostCustomCharScale((int)player->charID);
+	if (cs <= 0.0f) cs = 1.0f;
+
+	// Live world-space body & limb colliders built from the skater's animated bone matrices.
+	// In JSRF bind space, -Z is forward (face/chest/toes) and +Z is backward (back/hair/scarf).
+	float pelvisCenter[3], waistCenter[3], chestCenter[3], headCenter[3];
+	float rHip[3], rKnee[3], rAnkle[3], lHip[3], lKnee[3], lAnkle[3];
+	const float pelvisLocal[3] = {  0.00f, 10.30f, -0.05f };
+	const float waistLocal[3]  = {  0.00f, 11.40f, -0.25f };
+	const float chestLocal[3]  = {  0.00f, 13.80f, -0.35f };
+	const float headLocal[3]   = {  0.00f, 16.00f, -0.15f };
+	const float rHipLocal[3]   = { -0.67f, 10.60f, -0.05f };
+	const float rKneeLocal[3]  = { -0.81f,  7.26f, -0.01f };
+	const float rAnkleLocal[3] = { -0.93f,  3.41f,  0.09f };
+	const float lHipLocal[3]   = {  0.67f, 10.60f, -0.05f };
+	const float lKneeLocal[3]  = {  0.85f,  7.27f,  0.01f };
+	const float lAnkleLocal[3] = {  1.01f,  3.41f,  0.13f };
+	MulPointRowMajor(body->matrices[1].m,  pelvisLocal, pelvisCenter);
+	MulPointRowMajor(body->matrices[8].m,  waistLocal,  waistCenter);
+	MulPointRowMajor(body->matrices[9].m,  chestLocal,  chestCenter);
+	MulPointRowMajor(body->matrices[11].m, headLocal,   headCenter);
+	MulPointRowMajor(body->matrices[2].m,  rHipLocal,   rHip);
+	MulPointRowMajor(body->matrices[3].m,  rKneeLocal,  rKnee);
+	MulPointRowMajor(body->matrices[4].m,  rAnkleLocal, rAnkle);
+	MulPointRowMajor(body->matrices[5].m,  lHipLocal,   lHip);
+	MulPointRowMajor(body->matrices[6].m,  lKneeLocal,  lKnee);
+	MulPointRowMajor(body->matrices[7].m,  lAnkleLocal, lAnkle);
+	float floorY = player->position.y + 0.25f * cs;
+
+	// World-space unit +Z (backward) vector of the chest bone for back-hair anti-clipping.
+	const float * M_chest = body->matrices[9].m;
+	float backAxis[3] = { M_chest[8], M_chest[9], M_chest[10] };
+	Normalize3(backAxis);
+	float spineCenter[3];
+	const float spineLocal[3] = { 0.0f, 13.5f, 0.0f };
+	MulPointRowMajor(M_chest, spineLocal, spineCenter);
+
+	for (UINT g = 0; g < st->def->groupCount && g < CUSTOM_SPRING_MAX_GROUPS; g++) {
+		const CustomSpringGroup & grp = st->def->groups[g];
+		UINT count = grp.boneCount;
+		if (count > CUSTOM_SPRING_MAX_BONES) count = CUSTOM_SPRING_MAX_BONES;
+
+		// 1. Verlet integration + distance constraints + body collision
+		for (UINT j = 0; j < count; j++) {
+			const CustomSpringBone & b = grp.bones[j];
+			// Resolve root body bone for this chain
+			UINT rootIdx = j;
+			while (grp.bones[rootIdx].parentIdx >= 0 && (UINT)grp.bones[rootIdx].parentIdx < count) {
+				rootIdx = (UINT)grp.bones[rootIdx].parentIdx;
+			}
+			UINT bodyBone = grp.bones[rootIdx].parentBodyBone;
+			if (bodyBone >= 20) bodyBone = 9;
+			const float * M_body = body->matrices[bodyBone].m;
+
+			float restPos[3];
+			MulPointRowMajor(M_body, b.bindPos, restPos);
+
+			if (!st->initialized || b.parentIdx < 0) {
+				st->prevPos[g][j][0] = st->initialized ? st->pos[g][j][0] : restPos[0];
+				st->prevPos[g][j][1] = st->initialized ? st->pos[g][j][1] : restPos[1];
+				st->prevPos[g][j][2] = st->initialized ? st->pos[g][j][2] : restPos[2];
+				st->pos[g][j][0] = restPos[0];
+				st->pos[g][j][1] = restPos[1];
+				st->pos[g][j][2] = restPos[2];
+				continue;
+			}
+
+			// Hair chains (lighter gravity > -0.22) use stronger damping and softer stiffness so
+			// long twintails glide smoothly without elastic bouncing on jumps/turns.
+			float kept60 = b.damping;
+			if (b.gravity > -0.22f && kept60 > 0.56f) kept60 = 0.56f;
+			float kept = (float)pow((double)kept60, (double)step);
+			float push = step;
+			float grav = b.gravity * step * step;
+			if (kept60 > 0.0f && kept60 < 1.0f && kept > 1e-4f) {
+				// Exact framerate-independent scaling from StepClothTick (matches 60 Hz behavior at 240/480 Hz)
+				push = step * (1.0f - kept) / (1.0f - kept60);
+				grav = b.gravity * (kept60 / (1.0f - kept60)) * (1.0f - kept) / kept * step;
+			}
+			float vx = (st->pos[g][j][0] - st->prevPos[g][j][0]) * kept;
+			float vy = (st->pos[g][j][1] - st->prevPos[g][j][1]) * kept;
+			float vz = (st->pos[g][j][2] - st->prevPos[g][j][2]) * kept;
+			// Clamp only velocity RELATIVE to the chain root's motion so skating at high speed
+			// never fights the player's own translation while still preventing elastic hair bounce.
+			float anchorVx = (st->pos[g][rootIdx][0] - st->prevPos[g][rootIdx][0]) * kept;
+			float anchorVy = (st->pos[g][rootIdx][1] - st->prevPos[g][rootIdx][1]) * kept;
+			float anchorVz = (st->pos[g][rootIdx][2] - st->prevPos[g][rootIdx][2]) * kept;
+			float relVx = vx - anchorVx;
+			float relVy = vy - anchorVy;
+			float relVz = vz - anchorVz;
+			float vMax = (b.gravity > -0.22f ? 0.45f : 0.85f) * cs * step;
+			float vLen = (float)sqrt((double)(relVx * relVx + relVy * relVy + relVz * relVz));
+			if (vLen > vMax && vLen > 1e-6f) {
+				float vk = vMax / vLen;
+				relVx *= vk; relVy *= vk; relVz *= vk;
+			}
+			vx = anchorVx + relVx;
+			vy = anchorVy + relVy;
+			vz = anchorVz + relVz;
+			st->prevPos[g][j][0] = st->pos[g][j][0];
+			st->prevPos[g][j][1] = st->pos[g][j][1];
+			st->prevPos[g][j][2] = st->pos[g][j][2];
+
+			// Skirts (attached to hips/pelvis) keep firmer rest-pose stiffness so they hold their
+			// shape around the hips while skating; upward-arching ponytail ties / wings
+			// (parent restDir.y > 0.35) stay firm so arches never fold upside-down into a zig-zag;
+			// hanging hair uses softer pull; scarves hang freely.
+			float baseStiff = b.stiffness;
+			BOOL isSkirt = (bodyBone == 1 && b.gravity > -0.30f && b.gravity <= -0.18f);
+			BOOL isUpwardArch = (b.parentIdx >= 0 && (UINT)b.parentIdx < count && grp.bones[b.parentIdx].restDir[1] > 0.35f);
+			if (isUpwardArch) {
+				if (baseStiff < 0.45f) baseStiff = 0.45f;
+			} else if (isSkirt) {
+				if (baseStiff < 0.22f) baseStiff = 0.22f;
+			} else if (b.gravity > -0.22f && baseStiff > 0.045f) {
+				baseStiff = 0.045f;
+			}
+			float stiff = (b.gravity <= -0.30f ? baseStiff * 0.15f : baseStiff) * push;
+			st->pos[g][j][0] += vx + (restPos[0] - st->pos[g][j][0]) * stiff;
+			st->pos[g][j][1] += vy + grav + (restPos[1] - st->pos[g][j][1]) * stiff;
+			st->pos[g][j][2] += vz + (restPos[2] - st->pos[g][j][2]) * stiff;
+
+			// Compute world-space outward radial direction of this skirt/cloth panel from hips so
+			// directional leg capsules always push front panels forward, side panels outward, and
+			// back panels backward (never trapping a front panel behind a forward-kicking thigh).
+			float outDir[3] = { 0.0f, 0.0f, 1.0f };
+			BOOL lowerBody = (bodyBone == 1 || bodyBone == 2 || bodyBone == 3 || bodyBone == 5 || bodyBone == 6);
+			BOOL frontSkirt = (bodyBone == 1 && b.bindPos[2] < -0.15f);
+			if (lowerBody) {
+				float localOut[3] = { b.bindPos[0], 0.0f, b.bindPos[2] };
+				if (localOut[0] * localOut[0] + localOut[2] * localOut[2] < 1e-4f) {
+					localOut[2] = -1.0f;
+				}
+				const float * M_hips = body->matrices[1].m;
+				outDir[0] = localOut[0] * M_hips[0] + localOut[2] * M_hips[8];
+				outDir[1] = localOut[0] * M_hips[1] + localOut[2] * M_hips[9];
+				outDir[2] = localOut[0] * M_hips[2] + localOut[2] * M_hips[10];
+				Normalize3(outDir);
+			}
+
+			// Two constraint iterations keep cloth both outside moving limbs and at exact bone length.
+			UINT pi = (UINT)b.parentIdx;
+			float targetLen = b.length * cs;
+			for (int iter = 0; iter < 2; iter++) {
+				if (lowerBody) {
+					// Skirts, coats, and leg straps collide directionally against pelvis + leg capsules.
+					// Front skirt panels enforce `keepOnOutSide` on their matching thigh so skating
+					// forward never lets the thigh punch through the front of the skirt.
+					BOOL checkR = frontSkirt && (b.bindPos[0] <= 0.35f);
+					BOOL checkL = frontSkirt && (b.bindPos[0] >= -0.35f);
+					PushOutSphere(st->pos[g][j], pelvisCenter, 0.85f * cs);
+					PushOutCapsuleDirectional(st->pos[g][j], rHip, rKnee, 1.05f * cs, 0.88f * cs, outDir, checkR);
+					PushOutCapsuleDirectional(st->pos[g][j], lHip, lKnee, 1.05f * cs, 0.88f * cs, outDir, checkL);
+					PushOutCapsuleDirectional(st->pos[g][j], rKnee, rAnkle, 0.82f * cs, 0.65f * cs, outDir, FALSE);
+					PushOutCapsuleDirectional(st->pos[g][j], lKnee, lAnkle, 0.82f * cs, 0.65f * cs, outDir, FALSE);
+				} else {
+					// Hair, scarves, and upper-body cloth collide against torso capsule & head sphere
+					PushOutCapsule(st->pos[g][j], waistCenter, chestCenter, 1.45f * cs);
+					PushOutSphere(st->pos[g][j], headCenter, 1.15f * cs);
+					if (st->pos[g][j][1] < pelvisCenter[1]) {
+						PushOutCapsule(st->pos[g][j], rHip, rKnee, 0.85f * cs);
+						PushOutCapsule(st->pos[g][j], lHip, lKnee, 0.85f * cs);
+					}
+				}
+
+				// Keep back-mounted upper-body chains behind the torso's back plane
+				if (b.bindPos[2] > 0.25f && (bodyBone == 9 || bodyBone == 10 || bodyBone == 11)) {
+					float rel[3] = {
+						st->pos[g][j][0] - spineCenter[0],
+						st->pos[g][j][1] - spineCenter[1],
+						st->pos[g][j][2] - spineCenter[2],
+					};
+					float backDot = rel[0] * backAxis[0] + rel[1] * backAxis[1] + rel[2] * backAxis[2];
+					float minBack = 0.45f * cs;
+					if (backDot < minBack) {
+						float corr = minBack - backDot;
+						st->pos[g][j][0] += backAxis[0] * corr;
+						st->pos[g][j][1] += backAxis[1] * corr;
+						st->pos[g][j][2] += backAxis[2] * corr;
+					}
+				}
+
+				// Floor plane clamp so long skirts, straps, and coats never sink into the ground
+				if (st->pos[g][j][1] < floorY) {
+					st->pos[g][j][1] = floorY;
+				}
+
+				// Enforce exact bone length from parent (pin zero-length child bones directly to parent)
+				float dx = st->pos[g][j][0] - st->pos[g][pi][0];
+				float dy = st->pos[g][j][1] - st->pos[g][pi][1];
+				float dz = st->pos[g][j][2] - st->pos[g][pi][2];
+				float d = (float)sqrt((double)(dx * dx + dy * dy + dz * dz));
+				if (targetLen <= 1e-5f) {
+					st->pos[g][j][0] = st->pos[g][pi][0];
+					st->pos[g][j][1] = st->pos[g][pi][1];
+					st->pos[g][j][2] = st->pos[g][pi][2];
+				} else if (d > 1e-5f) {
+					float ux = dx / d, uy = dy / d, uz = dz / d;
+					// Prevent sharp zig-zag kinks on thick long hair segments (e.g. Neru's ponytail)
+					// by limiting single-joint bend angle ONLY when the two consecutive segments are
+					// roughly aligned in bind pose (so intentional hair-tie arches are never straightened).
+					int ppi = grp.bones[pi].parentIdx;
+					if (!lowerBody && b.length > 2.0f && ppi >= 0 && (UINT)ppi < count && grp.bones[pi].length > 1e-3f) {
+						float bp0x = grp.bones[pi].bindPos[0] - grp.bones[ppi].bindPos[0];
+						float bp0y = grp.bones[pi].bindPos[1] - grp.bones[ppi].bindPos[1];
+						float bp0z = grp.bones[pi].bindPos[2] - grp.bones[ppi].bindPos[2];
+						float bp1x = b.bindPos[0] - grp.bones[pi].bindPos[0];
+						float bp1y = b.bindPos[1] - grp.bones[pi].bindPos[1];
+						float bp1z = b.bindPos[2] - grp.bones[pi].bindPos[2];
+						float bl0 = (float)sqrt((double)(bp0x * bp0x + bp0y * bp0y + bp0z * bp0z));
+						float bl1 = (float)sqrt((double)(bp1x * bp1x + bp1y * bp1y + bp1z * bp1z));
+						float bindDot = (bl0 > 1e-4f && bl1 > 1e-4f)
+							? (bp0x * bp1x + bp0y * bp1y + bp0z * bp1z) / (bl0 * bl1) : 0.0f;
+						if (bindDot > 0.70f) {
+							float pdx = st->pos[g][pi][0] - st->pos[g][ppi][0];
+							float pdy = st->pos[g][pi][1] - st->pos[g][ppi][1];
+							float pdz = st->pos[g][pi][2] - st->pos[g][ppi][2];
+							float pd = (float)sqrt((double)(pdx * pdx + pdy * pdy + pdz * pdz));
+							if (pd > 1e-5f) {
+								float pux = pdx / pd, puy = pdy / pd, puz = pdz / pd;
+								float cd = ux * pux + uy * puy + uz * puz;
+								if (cd < 0.90f) {
+									// Project onto the ~25-degree cone around parent segment so thick low-poly
+									// ponytails (e.g. Neru's 4-5 unit segments) curve smoothly without origami kinks.
+									float px_ = ux - pux * cd;
+									float py_ = uy - puy * cd;
+									float pz_ = uz - puz * cd;
+									float pl = (float)sqrt((double)(px_ * px_ + py_ * py_ + pz_ * pz_));
+									if (pl > 1e-5f) {
+										const float sinMax = 0.43589f; // sqrt(1 - 0.90^2)
+										ux = pux * 0.90f + (px_ / pl) * sinMax;
+										uy = puy * 0.90f + (py_ / pl) * sinMax;
+										uz = puz * 0.90f + (pz_ / pl) * sinMax;
+									} else {
+										ux = pux; uy = puy; uz = puz;
+									}
+								}
+							}
+						}
+					}
+					st->pos[g][j][0] = st->pos[g][pi][0] + ux * targetLen;
+					st->pos[g][j][1] = st->pos[g][pi][1] + uy * targetLen;
+					st->pos[g][j][2] = st->pos[g][pi][2] + uz * targetLen;
+				}
+			}
+		}
+
+		// 2. Build world-space skinning matrices using parallel transport along each chain
+		//    so consecutive bones share a continuous twist frame (no bow-tie pinching on thick hair).
+		float boneR[CUSTOM_SPRING_MAX_BONES][3][3];
+		for (UINT j = 0; j < count; j++) {
+			const CustomSpringBone & b = grp.bones[j];
+			int childIdx = -1;
+			for (UINT c = j + 1; c < count; c++) {
+				if (grp.bones[c].parentIdx == (int)j) { childIdx = (int)c; break; }
+			}
+			// Parent rotation frame (body bone rotation for chain root, parent spring bone otherwise)
+			float Rp[3][3];
+			if (b.parentIdx >= 0 && (UINT)b.parentIdx < j) {
+				memcpy(Rp, boneR[b.parentIdx], sizeof(Rp));
+			} else {
+				UINT bodyBone = b.parentBodyBone < 20 ? b.parentBodyBone : 9;
+				const float * Mb = body->matrices[bodyBone].m;
+				// Extract orthonormal 3x3 from row-major D3DMATRIX (divide out charScale)
+				float invCs = 1.0f / cs;
+				float c0[3] = { Mb[0] * invCs, Mb[1] * invCs, Mb[2] * invCs };
+				float c1[3] = { Mb[4] * invCs, Mb[5] * invCs, Mb[6] * invCs };
+				float c2[3] = { Mb[8] * invCs, Mb[9] * invCs, Mb[10] * invCs };
+				Normalize3(c0); Normalize3(c1); Normalize3(c2);
+				Rp[0][0] = c0[0]; Rp[0][1] = c1[0]; Rp[0][2] = c2[0];
+				Rp[1][0] = c0[1]; Rp[1][1] = c1[1]; Rp[1][2] = c2[1];
+				Rp[2][0] = c0[2]; Rp[2][1] = c1[2]; Rp[2][2] = c2[2];
+			}
+
+			float R[3][3];
+			if (b.parentIdx < 0) {
+				// Root bone stays rigidly aligned to its parent body bone so the collar/seam never tears or spikes
+				memcpy(R, Rp, sizeof(R));
+			} else {
+				float curDir[3];
+				if (childIdx >= 0) {
+					curDir[0] = st->pos[g][childIdx][0] - st->pos[g][j][0];
+					curDir[1] = st->pos[g][childIdx][1] - st->pos[g][j][1];
+					curDir[2] = st->pos[g][childIdx][2] - st->pos[g][j][2];
+				} else {
+					UINT pi = (UINT)b.parentIdx;
+					curDir[0] = st->pos[g][j][0] - st->pos[g][pi][0];
+					curDir[1] = st->pos[g][j][1] - st->pos[g][pi][1];
+					curDir[2] = st->pos[g][j][2] - st->pos[g][pi][2];
+				}
+				Normalize3(curDir);
+
+				float predDir[3] = {
+					Rp[0][0] * b.restDir[0] + Rp[0][1] * b.restDir[1] + Rp[0][2] * b.restDir[2],
+					Rp[1][0] * b.restDir[0] + Rp[1][1] * b.restDir[1] + Rp[1][2] * b.restDir[2],
+					Rp[2][0] * b.restDir[0] + Rp[2][1] * b.restDir[1] + Rp[2][2] * b.restDir[2],
+				};
+				Normalize3(predDir);
+				float Rd[3][3];
+				RotBetween3(predDir, curDir, Rd);
+				for (int r = 0; r < 3; r++)
+					for (int c = 0; c < 3; c++)
+						R[r][c] = Rd[r][0] * Rp[0][c] + Rd[r][1] * Rp[1][c] + Rd[r][2] * Rp[2][c];
+			}
+			memcpy(boneR[j], R, sizeof(R));
+
+			float * M = st->skinMat[g][j];
+			// Row-major D3DMATRIX: v_out = v * M = (cs * R) * (v - bindPos) + pos
+			M[0]  = R[0][0] * cs; M[1]  = R[1][0] * cs; M[2]  = R[2][0] * cs; M[3]  = 0.0f;
+			M[4]  = R[0][1] * cs; M[5]  = R[1][1] * cs; M[6]  = R[2][1] * cs; M[7]  = 0.0f;
+			M[8]  = R[0][2] * cs; M[9]  = R[1][2] * cs; M[10] = R[2][2] * cs; M[11] = 0.0f;
+			float rbx = (R[0][0] * b.bindPos[0] + R[0][1] * b.bindPos[1] + R[0][2] * b.bindPos[2]) * cs;
+			float rby = (R[1][0] * b.bindPos[0] + R[1][1] * b.bindPos[1] + R[1][2] * b.bindPos[2]) * cs;
+			float rbz = (R[2][0] * b.bindPos[0] + R[2][1] * b.bindPos[1] + R[2][2] * b.bindPos[2]) * cs;
+			M[12] = st->pos[g][j][0] - rbx;
+			M[13] = st->pos[g][j][1] - rby;
+			M[14] = st->pos[g][j][2] - rbz;
+			M[15] = 1.0f;
+		}
+	}
+	st->initialized = TRUE;
+}
+
+void DrawCustomSprings(CPlayer * player, float fade) {
+	CustomSpringState * st = FindSpringState(player, FALSE);
+	if (st == NULL || st->def == NULL || !st->initialized) return;
+	for (UINT g = 0; g < st->def->groupCount && g < CUSTOM_SPRING_MAX_GROUPS; g++) {
+		PlayerModel * m = st->models[g];
+		if (m == NULL || m->matrices == NULL) continue;
+		UINT count = st->def->groups[g].boneCount;
+		if (count > m->matrixCount) count = m->matrixCount;
+		for (UINT j = 0; j < count; j++) {
+			PushMatrix();
+			MultiMatrix(st->skinMat[g][j]);
+			StoreMatrix(m->matrices[j].m);
+			PopMatrix();
+		}
+		m->alphaOverride = fade;
+		player->SetModelColour((ModelNode *)m->secondMesh, player->modelColour);
+		m->shaderValues[0] = player->backTagFade_MAYBE;
+		m->shaderValues[1] = player->modelShaderB_MAYBE;
+		m->shaderValues[2] = player->backTagTeam_MAYBE;
+		m->stage1AlphaOffset = player->regionValue;
+		m->DrawAt(m);
+		m->alphaOverride = 1.0f;
+		player->SetModelColour((ModelNode *)m->secondMesh, (DWORD)-1);
+	}
+}
+#endif
 
 // The random part of a cloth's wobble is drawn once a 60 Hz frame and held for the frame's ticks: each node's swing
 // and, for a cloth of one row, the turn of its side
@@ -242,6 +769,12 @@ void CPlayer::attachCurrentPlayerFiles_MAYBE(UINT charId) {
 	} while (i < 13);
 	this->shadowModel = (PlayerModel *)FileGet(eFILETYPE_CURRENT_PLAYER, charId, 2, 0);
 	this->overlayModel_MAYBE = (PlayerModel *)FileGet(eFILETYPE_CURRENT_PLAYER, charId, 1, 0);
+#if JET2_MOD_CHARACTERS
+	if (charId >= CUSTOM_CHAR_BASE_ID && HostCustomCharSprings((int)charId) != NULL) {
+		for (UINT part = 0; part < 10; part++) this->partObjects[part] = NULL;
+		AttachCustomSprings(this, charId);
+	} else
+#endif
 	for (UINT part = 0; part < 10; part++) {
 		Progress * model = (Progress *)FileGet(eFILETYPE_CURRENT_PLAYER, charId, 3, part);
 		if (model != NULL) {
@@ -1381,6 +1914,14 @@ void CPlayer::UpdatePose() {
 	RotateX(this->someAngleYZ);
 	RotateZ(this->someAngleXY);
 	RotateY(this->someAngleXZ + 0x8000);
+#if JET2_MOD_CHARACTERS
+	if (this->charID >= CUSTOM_CHAR_BASE_ID) {
+		float yo = HostCustomCharYOffset((int)this->charID);
+		if (yo != 0.0f) SetTranslateTransformed(0.0f, yo, 0.0f);
+		float cs = HostCustomCharScale((int)this->charID);
+		if (cs != 1.0f) Scale(cs, cs, cs);
+	}
+#endif
 	this->currentPlayerFiles[0]->Animate(this->pose, 0.0f);
 	PopMatrix();
 	UINT point = 0;
@@ -1484,6 +2025,11 @@ void CPlayer::UpdatePose() {
 		}
 	}
 	PopMatrix();
+#if JET2_MOD_CHARACTERS
+	if (this->charID >= CUSTOM_CHAR_BASE_ID) {
+		StepCustomSprings(this, g_playerStep);
+	}
+#endif
 
 	// The tag outline, light and wetness values for the model
 	this->backTagTeam_MAYBE = 1.75f;

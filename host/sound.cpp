@@ -1250,7 +1250,9 @@ void Mix(float * out) {
 
 unsigned __stdcall MixerThread(void *) {
 	// JSRF_MUTE=1 (tools/test.py): no device, as without one; the mixer still runs at its pace
-	bool muted = getenv("JSRF_MUTE") && atoi(getenv("JSRF_MUTE"));
+	// JSRF_MUTE=1 (tools/test.py) or --mute: no device, as without one; the mixer still runs at its pace
+	const char * cmd = GetCommandLineA();
+	bool muted = (getenv("JSRF_MUTE") && atoi(getenv("JSRF_MUTE"))) || (cmd && strstr(cmd, "--mute") != nullptr);
 	bool silent = muted;
 	static float samples[BLOCKS][BLOCK * 2];
 #ifdef _WIN32

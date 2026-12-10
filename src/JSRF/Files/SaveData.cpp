@@ -6,6 +6,7 @@ Save data and closely-related runtime data.
 #include <xtl.h>
 
 #include "SaveData.hpp"
+#include "../Core/CustomCharacters.hpp"
 #include "../Event/Action.hpp"
 #include "../Menu/RoboyMenuFull.hpp" // resetHighScores
 #include "../../MUSASHI/MMath.hpp" // Random
@@ -254,7 +255,10 @@ void CSaveData::LockCharacter(ePLAYERCHARID CharId) {
 // Address: 0x00039D10
 // Status: matching
 BOOL CSaveData::IsCharacterUnlocked(ePLAYERCHARID CharId) {
-	if ((unsigned)CharId < 0x20 && (m_SaveData.m_dwUnlockedChars & (1 << CharId))) {
+	if ((unsigned)CharId < 24 && (m_SaveData.m_dwUnlockedChars & (1 << CharId))) {
+		return TRUE;
+	}
+	if (HostCustomCharExists((int)CharId)) {
 		return TRUE;
 	}
 

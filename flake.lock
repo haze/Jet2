@@ -1,0 +1,79 @@
+{
+  "nodes": {
+    "dlss": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1792164395,
+        "narHash": "sha256-20+I/5rGrtBpJzkOMUftcGTO9Do/pwD46fgRALAiUmI=",
+        "owner": "NVIDIA",
+        "repo": "DLSS",
+        "rev": "9981c6350dc58c0ce21f024fd65e31e851c31689",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NVIDIA",
+        "repo": "DLSS",
+        "type": "github"
+      }
+    },
+    "jet2-decomp": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796623684,
+        "narHash": "sha256-pwvSlwb1U0dqs9qJmmU+t9O0VKepyg1TpCsvxiXCQ0U=",
+        "owner": "2Jet2Set",
+        "repo": "Jet2Decomp",
+        "rev": "2dce76fc971d06adcc3565ad6ec5f31a65eeac49",
+        "type": "github"
+      },
+      "original": {
+        "owner": "2Jet2Set",
+        "repo": "Jet2Decomp",
+        "rev": "2dce76fc971d06adcc3565ad6ec5f31a65eeac49",
+        "type": "github"
+      }
+    },
+    "msvc-wine": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1794483523,
+        "narHash": "sha256-7EHHCZcFKJL5GVRBwxdcbbY2LRKY6jyheFwzc5NZtjQ=",
+        "owner": "mstorsjo",
+        "repo": "msvc-wine",
+        "rev": "5dd115047b7ddcbb53cbc8b5b14163a20f4334fe",
+        "type": "github"
+      },
+      "original": {
+        "owner": "mstorsjo",
+        "repo": "msvc-wine",
+        "type": "github"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1796541329,
+        "narHash": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "f13cc2263db2091fb4650f8029eb334455cbde33",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "dlss": "dlss",
+        "jet2-decomp": "jet2-decomp",
+        "msvc-wine": "msvc-wine",
+        "nixpkgs": "nixpkgs"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

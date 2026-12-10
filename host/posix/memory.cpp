@@ -435,11 +435,22 @@ _HostCallOnStack:
 )");
 #endif
 
+static char s_cmdline[4096];
+static void SaveCommandLine(int argc, char ** argv) {
+	size_t pos = 0;
+	for (int i = 0; i < argc && pos + 2 < sizeof(s_cmdline); i++) {
+		if (i > 0) s_cmdline[pos++] = ' ';
+		const char * a = argv[i];
+		while (*a && pos + 1 < sizeof(s_cmdline)) s_cmdline[pos++] = *a++;
+	}
+	s_cmdline[pos] = '\0';
+}
+extern "C" const char * GetCommandLineA(void) { return s_cmdline; }
 // The game's constructors are the program's own (no section of them), run before main; main runs the game on the
 // thread's own stack
 #ifdef __ANDROID__
 // SDL's activity calls it, on a thread whose stack is as large as another system's first one (tools/android.py)
 extern "C" int SDL_main(int, char **) { return game_main(); }
 #else
-int main() { return game_main(); }
+int main(int argc, char ** argv) { SaveCommandLine(argc, argv); return game_main(); }
 #endif

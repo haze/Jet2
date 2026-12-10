@@ -367,6 +367,7 @@ SHORT GetKeyState(int key);
 SHORT GetAsyncKeyState(int key);
 
 // the rest
+const char * GetCommandLineA(void);
 void ExitProcess(UINT code);
 BOOL TerminateProcess(HANDLE process, UINT code);
 void OutputDebugStringA(const char * text);

@@ -1008,11 +1008,12 @@ void setMusic(int id, UINT mode) {
 // too. A game song picked, with the custom music mixed in, plays as picked.
 void setGarageMusic(int id) {
 	int mode = HostCustomMusicMode();
+	int shuffle = MusicShuffleMode();
 	char path[40];
 	if (id >= CUSTOM_SONG && (mode == 0 || !HostCustomMusicPath(id - CUSTOM_SONG, path, sizeof path))) {
 		id = 0x1E;   // the song is not there (any more): the default
-		if (mode != 0) id = GARAGE_RADIO;
-	} else if (mode != 0 && id < CUSTOM_SONG && (mode == 2 || id == 0x1E)) {
+		if (mode != 0 || shuffle != 0) id = GARAGE_RADIO;
+	} else if (id < CUSTOM_SONG && ((mode != 0 && (mode == 2 || id == 0x1E)) || (shuffle != 0 && id == 0x1E))) {
 		id = GARAGE_RADIO;
 	}
 	setMusic(id, 0);

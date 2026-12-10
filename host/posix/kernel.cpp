@@ -1436,7 +1436,18 @@ char * lstrcatA(char * to, const char * from) { return strcat(to, from); }
 int lstrcmpA(const char * a, const char * b) { return strcmp(a, b); }
 int lstrcmpiA(const char * a, const char * b) { return strcasecmp(a, b); }
 
-int wvsprintfA(char * out, const char * format, va_list arguments) { return vsprintf(out, Format(format).c_str(), arguments); }
+int wvsprintfA(char * out, const char * format, va_list arguments) {
+	// The game sometimes passes `out` itself as a `%s` argument (e.g. `wsprintf(path, "%s%02d.dat", path, n)`),
+	// which is UB in glibc `vsprintf` and truncates `path` to empty before reading it. Format into a temp buffer first.
+	char tmp[4096];
+	int count = vsnprintf(tmp, sizeof(tmp), Format(format).c_str(), arguments);
+	if (count >= 0) {
+		size_t copy = (size_t)count < sizeof(tmp) ? (size_t)count : sizeof(tmp) - 1;
+		memcpy(out, tmp, copy);
+		out[copy] = '\0';
+	}
+	return count;
+}
 int wsprintfA(char * out, const char * format, ...) {
 	va_list arguments;
 	va_start(arguments, format);
@@ -1446,7 +1457,7 @@ int wsprintfA(char * out, const char * format, ...) {
 }
 
 // The game's sprintf and vsprintf (x64/include/posix.h names them so), with Windows' formats
-int game_vsprintf(char * out, const char * format, va_list arguments) { return vsprintf(out, Format(format).c_str(), arguments); }
+int game_vsprintf(char * out, const char * format, va_list arguments) { return wvsprintfA(out, format, arguments); }
 int game_sprintf(char * out, const char * format, ...) {
 	va_list arguments;
 	va_start(arguments, format);
