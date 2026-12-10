@@ -75,17 +75,31 @@ bool HostBackground() {
 	static const bool on = getenv("JSRF_BACKGROUND") && atoi(getenv("JSRF_BACKGROUND"));
 	return on;
 }
-bool HostWindowFront() { return !HostBackground() && GetForegroundWindow() == g_window; }
+static bool s_focused = true;
+bool HostWindowFront() { return !HostBackground() && s_focused && GetForegroundWindow() == g_window; }
 
 static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
 	if ((message == WM_KEYDOWN || message == WM_CHAR) && HostNetKey(message, wparam)) return 0;
 	switch (message) {
+	case WM_ACTIVATE:
+		s_focused = LOWORD(wparam) != WA_INACTIVE;
+		break;
+	case WM_ACTIVATEAPP:
+		s_focused = wparam != 0;
+		break;
+	case WM_SETFOCUS:
+		s_focused = true;
+		break;
+	case WM_KILLFOCUS:
+		s_focused = false;
+		break;
 	case WM_CLOSE:
 	case WM_DESTROY:
 		HostNetCancel();   // the server is told this player has gone
 		HostLogEnded("the window was closed");
 		ExitProcess(0);
 	case WM_INPUT: {
+		if (!HostWindowFront()) break;
 		// the mouse's own motion (not the pointer's, which stops at the screen's edge), for mouse look
 		RAWINPUT raw;
 		UINT size = sizeof raw;
@@ -210,9 +224,26 @@ static void ReadOptions() {
 	g_options.paperWhite = std::clamp(g_options.paperWhite, 50, 500);
 	if (g_options.hdrPeak != 0) g_options.hdrPeak = std::clamp(g_options.hdrPeak, 400, 10000);
 	if (g_options.hdrUiWhite != 0) g_options.hdrUiWhite = std::clamp(g_options.hdrUiWhite, 80, 500);
+	if (const char * cmd = GetCommandLineA()) {
+		if (strstr(cmd, "--windowed")) {
+			g_options.fullscreen = false;
+			int screenH = GetSystemMetrics(SM_CYSCREEN);
+			if (g_options.height == 0 || (screenH > 0 && g_options.height >= screenH)) {
+				g_options.width = 1920;
+				g_options.height = 1080;
+			}
+		} else if (strstr(cmd, "--fullscreen")) {
+			g_options.fullscreen = true;
+		}
+	}
 	// custom music: its songs are looked for from the start, so they are ready for the first radio song (host/music.cpp)
 	void HostCustomMusicStart();
 	if (g_options.customMusic) HostCustomMusicStart();
+#if JET2_MOD_CHARACTERS
+	// custom characters: scanned from custom/characters/ beside the executable (host/characters.cpp)
+	void HostCustomCharsStart();
+	HostCustomCharsStart();
+#endif
 }
 
 // The custom music setting (host/music.cpp): 0 off, 1 mixed, 2 only

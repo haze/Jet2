@@ -1118,6 +1118,42 @@ int CEffectManager::IsOver(int handle) {
 	return over;
 }
 
+#if JET2_MOD_CHARACTERS
+static void TintParticleColours(int colours[12], int tr, int tg, int tb) {
+	for (int k = 0; k < 3; k++) {
+		int r0 = colours[k * 4 + 1];
+		int g0 = colours[k * 4 + 2];
+		int b0 = colours[k * 4 + 3];
+		int peak = r0 > g0 ? (r0 > b0 ? r0 : b0) : (g0 > b0 ? g0 : b0);
+		if (peak <= 0) continue;
+		// Keep keyframe 0 (birth) slightly white-hot so sparks pop, then full trail color for mid & fadeout.
+		int cr = (k == 0) ? (255 * 45 + tr * 55) / 100 : tr;
+		int cg = (k == 0) ? (255 * 45 + tg * 55) / 100 : tg;
+		int cb = (k == 0) ? (255 * 45 + tb * 55) / 100 : tb;
+		colours[k * 4 + 1] = (cr * peak) / 255;
+		colours[k * 4 + 2] = (cg * peak) / 255;
+		colours[k * 4 + 3] = (cb * peak) / 255;
+	}
+}
+
+extern "C" void TintParticleEffect(CEffectManager * mgr, int handle, DWORD argb) {
+	if (mgr == NULL || handle < 0 || (argb & 0xFFFFFFu) == 0) return;
+	int tr = (int)((argb >> 16) & 0xFF);
+	int tg = (int)((argb >> 8) & 0xFF);
+	int tb = (int)(argb & 0xFF);
+	do {
+		CParticleSystem * system = findSystem(mgr, handle);
+		if (!system) return;
+		TintParticleColours(system->paramsStart.colours, tr, tg, tb);
+		TintParticleColours(system->paramsEnd.colours, tr, tg, tb);
+		TintParticleColours(system->params.colours, tr, tg, tb);
+		int next = system->linkedHandle;
+		if (!next || !findSystem(mgr, next)) return;
+		handle = next;
+	} while (true);
+}
+#endif
+
 // Address: 0x000609E0
 // Status: matching
 void CEffectManager::SetBlend(int handle, float factor) {

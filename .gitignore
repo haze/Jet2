@@ -1,11 +1,13 @@
 build/
 boundary.txt
 .local/
+.direnv/
 __pycache__/
 # what the build and the game write to the root, as in a release
 /jsrf.exe
 /jsrf.pdb
 /launcher.exe
+/jet2-server.exe
 /jsrf.ini
 /jsrf.log
 /game/

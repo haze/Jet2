@@ -23,8 +23,13 @@ the surviving body are identical-code folds.
 
 #include "PlayerEffects.hpp"
 #include "PlayerHelpers.hpp"
+#include "../Core/CustomCharacters.hpp"
 #include "../Effect/CShards.hpp" // CollisionPlane, DistanceToPlane
 #include "../../MUSASHI/MMath.hpp"
+
+#if JET2_MOD_CHARACTERS
+extern "C" void TintParticleEffect(CEffectManager * mgr, int handle, DWORD argb);
+#endif
 #include "../Core/TickRate.hpp"
 
 float __cdecl FAbs(float x);
@@ -94,6 +99,19 @@ extern int g_texIndexPerStage[4];
 		*(active) = 0; \
 	} \
 }
+
+#if JET2_MOD_CHARACTERS
+#define keepGrindEffect(effects, handle, active, wanted, type, position, spawnDir, dir, useScale, scale, tint) { \
+	int _wasNew = (*(handle) < 0); \
+	keepEffect((effects), (handle), (active), (wanted), (type), (position), (spawnDir), (dir), (useScale), (scale)); \
+	if (_wasNew && *(handle) >= 0 && (tint) != 0) { \
+		TintParticleEffect((effects), *(handle), (tint)); \
+	} \
+}
+#else
+#define keepGrindEffect(effects, handle, active, wanted, type, position, spawnDir, dir, useScale, scale, tint) \
+	keepEffect((effects), (handle), (active), (wanted), (type), (position), (spawnDir), (dir), (useScale), (scale))
+#endif
 
 // Constructor: no effects yet (handles -1, nothing shown).
 // Address: 0x000947F0
@@ -216,20 +234,25 @@ void CPlayerEffects::Exec1Default() {
 	boneSpan.x = player->attachPointsWorld[4].x - player->attachPointsWorld[3].x;
 	boneSpan.y = player->attachPointsWorld[4].y - player->attachPointsWorld[3].y;
 	boneSpan.z = player->attachPointsWorld[4].z - player->attachPointsWorld[3].z;
+#if JET2_MOD_CHARACTERS
+	DWORD sparkTint = (player->charID >= CUSTOM_CHAR_BASE_ID) ? HostCustomCharTrailColor((int)player->charID) : 0;
+#else
+	DWORD sparkTint = 0;
+#endif
 	if (getMissionFlags5Inverted() & 1) {
 		D3DVECTOR dir = velocity;
 		if (FAbs(player->speedForwards) >= grindSetting(eGRAPHICSSETTINGTYPE_GRIND_NS)) {
 			speedEffectStrength(strength, player);
 			vNormalized(&dir, &dir);
-			keepEffect(effects, &this->handles[0], &this->active[0], (player->animationFlags & 1) && player->grindBraking == 0, 0, &player->attachPointsWorld[0], NULL, &dir, TRUE, strength);
-			keepEffect(effects, &this->handles[1], &this->active[1], (player->animationFlags & 2) && player->grindBraking == 0, 0, &player->attachPointsWorld[1], NULL, &dir, TRUE, strength);
-			keepEffect(effects, &this->handles[2], &this->active[2], (player->animationFlags & 1) && player->grindBraking != 0, 3, &player->attachPointsWorld[0], NULL, &dir, TRUE, strength);
-			keepEffect(effects, &this->handles[3], &this->active[3], (player->animationFlags & 2) && player->grindBraking != 0, 3, &player->attachPointsWorld[1], NULL, &dir, TRUE, strength);
+			keepGrindEffect(effects, &this->handles[0], &this->active[0], (player->animationFlags & 1) && player->grindBraking == 0, 0, &player->attachPointsWorld[0], NULL, &dir, TRUE, strength, sparkTint);
+			keepGrindEffect(effects, &this->handles[1], &this->active[1], (player->animationFlags & 2) && player->grindBraking == 0, 0, &player->attachPointsWorld[1], NULL, &dir, TRUE, strength, sparkTint);
+			keepGrindEffect(effects, &this->handles[2], &this->active[2], (player->animationFlags & 1) && player->grindBraking != 0, 3, &player->attachPointsWorld[0], NULL, &dir, TRUE, strength, sparkTint);
+			keepGrindEffect(effects, &this->handles[3], &this->active[3], (player->animationFlags & 2) && player->grindBraking != 0, 3, &player->attachPointsWorld[1], NULL, &dir, TRUE, strength, sparkTint);
 		} else {
-			keepEffect(effects, &this->handles[0], &this->active[0], FALSE, 0, &player->attachPointsWorld[0], NULL, &dir, TRUE, 0.0f);
-			keepEffect(effects, &this->handles[1], &this->active[1], FALSE, 0, &player->attachPointsWorld[1], NULL, &dir, TRUE, 0.0f);
-			keepEffect(effects, &this->handles[2], &this->active[2], FALSE, 3, &player->attachPointsWorld[0], NULL, &dir, TRUE, 0.0f);
-			keepEffect(effects, &this->handles[3], &this->active[3], FALSE, 3, &player->attachPointsWorld[1], NULL, &dir, TRUE, 0.0f);
+			keepGrindEffect(effects, &this->handles[0], &this->active[0], FALSE, 0, &player->attachPointsWorld[0], NULL, &dir, TRUE, 0.0f, sparkTint);
+			keepGrindEffect(effects, &this->handles[1], &this->active[1], FALSE, 0, &player->attachPointsWorld[1], NULL, &dir, TRUE, 0.0f, sparkTint);
+			keepGrindEffect(effects, &this->handles[2], &this->active[2], FALSE, 3, &player->attachPointsWorld[0], NULL, &dir, TRUE, 0.0f, sparkTint);
+			keepGrindEffect(effects, &this->handles[3], &this->active[3], FALSE, 3, &player->attachPointsWorld[1], NULL, &dir, TRUE, 0.0f, sparkTint);
 		}
 	}
 	if (getMissionFlags5Inverted() & 0x800) {
@@ -237,11 +260,11 @@ void CPlayerEffects::Exec1Default() {
 		if (FAbs(player->speedForwards) >= grindSetting(eGRAPHICSSETTINGTYPE_GRIND_NS)) {
 			speedEffectStrength(strength, player);
 			vNormalized(&dir, &dir);
-			keepEffect(effects, &this->handles[16], &this->active[16], (player->animationFlags & 0x800) != 0, 3, &player->attachPointsWorld[0], NULL, &dir, TRUE, strength);
-			keepEffect(effects, &this->handles[17], &this->active[17], (player->animationFlags & 0x1000) != 0, 3, &player->attachPointsWorld[0], NULL, &dir, TRUE, strength);
+			keepGrindEffect(effects, &this->handles[16], &this->active[16], (player->animationFlags & 0x800) != 0, 3, &player->attachPointsWorld[0], NULL, &dir, TRUE, strength, sparkTint);
+			keepGrindEffect(effects, &this->handles[17], &this->active[17], (player->animationFlags & 0x1000) != 0, 3, &player->attachPointsWorld[0], NULL, &dir, TRUE, strength, sparkTint);
 		} else {
-			keepEffect(effects, &this->handles[16], &this->active[16], FALSE, 3, &player->attachPointsWorld[0], NULL, &dir, TRUE, 0.0f);
-			keepEffect(effects, &this->handles[17], &this->active[17], FALSE, 3, &player->attachPointsWorld[0], NULL, &dir, TRUE, 0.0f);
+			keepGrindEffect(effects, &this->handles[16], &this->active[16], FALSE, 3, &player->attachPointsWorld[0], NULL, &dir, TRUE, 0.0f, sparkTint);
+			keepGrindEffect(effects, &this->handles[17], &this->active[17], FALSE, 3, &player->attachPointsWorld[0], NULL, &dir, TRUE, 0.0f, sparkTint);
 		}
 		D3DVECTOR dir2 = velocity;
 		if (FSqrt(velocity.x * velocity.x + velocity.y * velocity.y + velocity.z * velocity.z) > 1.0f) {
@@ -249,8 +272,8 @@ void CPlayerEffects::Exec1Default() {
 			strength = player->speedForwards * 0.432f;
 			strength = fmin(strength, 1.0f);
 			strength = fmax(strength, 0.2f);
-			keepEffect(effects, &this->handles[14], &this->active[14], (player->animationFlags & 0x200) != 0, 2, &player->attachPointsWorld[0], NULL, NULL, TRUE, strength);
-			keepEffect(effects, &this->handles[15], &this->active[15], (player->animationFlags & 0x400) != 0, 2, &player->attachPointsWorld[1], NULL, NULL, TRUE, strength);
+			keepGrindEffect(effects, &this->handles[14], &this->active[14], (player->animationFlags & 0x200) != 0, 2, &player->attachPointsWorld[0], NULL, NULL, TRUE, strength, sparkTint);
+			keepGrindEffect(effects, &this->handles[15], &this->active[15], (player->animationFlags & 0x400) != 0, 2, &player->attachPointsWorld[1], NULL, NULL, TRUE, strength, sparkTint);
 		}
 	}
 	if (getMissionFlags5Inverted() & 4) {
@@ -260,8 +283,8 @@ void CPlayerEffects::Exec1Default() {
 			strength = fmin(strength, 1.0f);
 			strength = fmax(strength, 0.2f);
 			vNormalized(&dir2, &dir2);
-			keepEffect(effects, &this->handles[4], &this->active[4], (player->animationFlags & 8) != 0, 2, &player->attachPointsWorld[0], NULL, NULL, TRUE, strength);
-			keepEffect(effects, &this->handles[5], &this->active[5], (player->animationFlags & 0x10) != 0, 2, &player->attachPointsWorld[1], NULL, NULL, TRUE, strength);
+			keepGrindEffect(effects, &this->handles[4], &this->active[4], (player->animationFlags & 8) != 0, 2, &player->attachPointsWorld[0], NULL, NULL, TRUE, strength, sparkTint);
+			keepGrindEffect(effects, &this->handles[5], &this->active[5], (player->animationFlags & 0x10) != 0, 2, &player->attachPointsWorld[1], NULL, NULL, TRUE, strength, sparkTint);
 		}
 	}
 	D3DVECTOR * bone = &player->attachPointsWorld[3];

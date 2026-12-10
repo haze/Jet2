@@ -206,9 +206,17 @@ static void Mouse(XPad & pad) {
 		GetClientRect(g_window, &client);
 		ClientToScreen(g_window, &corner);
 		OffsetRect(&client, corner.x, corner.y);
-		if (!held && GetCursorPos(&pointer) && PtInRect(&client, pointer) && !(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) held = true;
-		if (!held) active = false;
-		else if (polls++ % 16 == 0) ClipCursor(&client);
+		bool inWindow = GetCursorPos(&pointer) && PtInRect(&client, pointer);
+		if (!g_options.fullscreen) {
+			if (!inWindow) {
+				active = false;
+				held = false;
+			}
+		} else {
+			if (!held && inWindow && !(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) held = true;
+			if (!held) active = false;
+			else if (polls++ % 16 == 0) ClipCursor(&client);
+		}
 	} else if (held) {
 		held = false;
 		polls = 0;

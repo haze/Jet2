@@ -1257,8 +1257,9 @@ unsigned __stdcall MixerThread(void *) {
 	// 32-bit float to the device: the 24 bits of the console's mix are kept whole
 	WAVEFORMATEX format = { 3 /* WAVE_FORMAT_IEEE_FLOAT */, 2, RATE, RATE * 8, 8, 32, 0 };
 	HWAVEOUT device = nullptr;
-	// JSRF_MUTE=1 (tools/test.py): no device, as without one; the mixer still runs at its pace
-	bool muted = getenv("JSRF_MUTE") && atoi(getenv("JSRF_MUTE"));
+	// JSRF_MUTE=1 (tools/test.py) or --mute: no device, as without one; the mixer still runs at its pace
+	const char * cmd = GetCommandLineA();
+	bool muted = (getenv("JSRF_MUTE") && atoi(getenv("JSRF_MUTE"))) || (cmd && strstr(cmd, "--mute") != nullptr);
 	bool silent = muted;
 	bool pcm16 = false;
 	if (!silent && waveOutOpen(&device, WAVE_MAPPER, &format, (DWORD_PTR)done, 0, CALLBACK_EVENT) != MMSYSERR_NOERROR) {

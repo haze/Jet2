@@ -20,6 +20,7 @@ this file alone (Exec0Default, Exec1Default, Exec1Event and the draw lists, Play
 NetGhostPose are its tick.
 */
 #include <string.h>
+#include "../Core/CustomCharacters.hpp"
 #include "PlayerHelpers.hpp"
 #include "PlayerTick.hpp"
 #include "../Files/Files.hpp"
@@ -340,7 +341,8 @@ void NetGhostsTick() {
 		DWORD number = running->idDigits34 % 100;
 		if (number == 94 || number == 95 || number == 97) number = 0;
 		mine.place = (int)(running->chapter * 1000 + number);
-		mine.character = (int)g_lpActMan->GetGlobal(eGLOBAL_CHARID_P1);
+		int p1Char = (int)g_lpActMan->GetGlobal(eGLOBAL_CHARID_P1);
+		mine.character = p1Char < CUSTOM_CHAR_BASE_ID ? p1Char : HostCustomCharBaseId(p1Char);
 		mine.position[0] = me->position.x;
 		mine.position[1] = me->position.y;
 		mine.position[2] = me->position.z;

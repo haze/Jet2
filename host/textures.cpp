@@ -474,10 +474,55 @@ static bool Create(const XTextureInfo & info, const uint8_t * data, CacheEntry &
 	return entry.texture != nullptr;
 }
 
+#if JET2_MOD_CHARACTERS
+static std::unordered_map<std::wstring, gpu::Texture *> s_pngCache;
+static const std::wstring * s_pngOverride = nullptr;
+
+// Temporarily substitutes a custom PNG (e.g. a custom character's portrait or icon) for textures resolved
+// by HostGetTexture while active. Call with nullptr to restore normal resolution.
+void HostSetPngOverride(const std::wstring * path) {
+	if (s_pngOverride != path) {
+		s_pngOverride = path;
+		g_textureEpoch++;
+	}
+}
+
+static gpu::Texture * GetPngTexture(const std::wstring & path) {
+	auto it = s_pngCache.find(path);
+	if (it != s_pngCache.end()) return it->second;
+	std::vector<uint32_t> pixels;
+	UINT width = 0, height = 0;
+	gpu::Texture * texture = nullptr;
+	if (LoadPng(path, pixels, width, height) && width > 0 && height > 0 && width <= 16384 && height <= 16384) {
+		gpu::TextureDesc desc;
+		desc.width = width;
+		desc.height = height;
+		desc.generateMips = true;
+		gpu::SubData initial = { pixels.data(), width * 4, width * height * 4 };
+		texture = g_gpu->CreateTexture(desc, &initial);
+	}
+	if (!texture) HostLog("custom texture: could not load %ls", path.c_str());
+	s_pngCache[path] = texture;
+	return texture;
+}
+#endif
+
 bool HostGetTexture(const XPixelContainer * texture, HostTexture & out) {
 	if (!texture->Data) return false;
 	XTextureInfo info = XDecodeTexture(texture);
 	if (XIsDepth(info.format) || info.width > 4096 || info.height > 4096) return false;
+#if JET2_MOD_CHARACTERS
+	if (s_pngOverride && !info.cube && !info.volume) {
+		if (gpu::Texture * png = GetPngTexture(*s_pngOverride)) {
+			out.texture = png;
+			out.scaleU = info.linear ? 1.0f / info.width : 1.0f;
+			out.scaleV = info.linear ? 1.0f / info.height : 1.0f;
+			out.dimension = 2;
+			out.hd = true;
+			return true;
+		}
+	}
+#endif
 	CacheKey key = { texture->Data, texture->Format & ~3u, texture->Size };
 	CacheEntry & entry = s_cache[key];
 	if (entry.checked != s_frame) {

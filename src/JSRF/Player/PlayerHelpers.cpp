@@ -21,8 +21,65 @@ expand them, and the object still holds each one for its callers elsewhere.
 
 #include <string.h>
 #include "PlayerHelpers.hpp"
+#include "../Core/CustomCharacters.hpp"
 #include "../Stage/CStageRegions.hpp"
 #include "../Files/Files.hpp"
+
+#if JET2_MOD_CHARACTERS
+void FreeCustomSprings(CPlayer * player);
+void DrawCustomSprings(CPlayer * player, float fade);
+#endif
+
+static int s_customStamina[CUSTOM_CHAR_MAX];
+static bool s_customStaminaInit = false;
+
+static void EnsureCustomStaminaInit() {
+	if (!s_customStaminaInit) {
+		for (int i = 0; i < CUSTOM_CHAR_MAX; i++) s_customStamina[i] = -1;
+		s_customStaminaInit = true;
+	}
+}
+
+extern "C" void ApplyCustomCharStats(UINT charId, void * binBlock) {
+	if (binBlock == NULL) return;
+	CustomCharStatOverrides ov;
+	if (!HostCustomCharGetStatOverrides((int)charId, &ov)) return;
+	PlayerStats * s = (PlayerStats *)binBlock;
+	if (ov.mask & CUSTOM_STAT_MAX_STAMINA)      s->maxStamina = ov.maxStamina;
+	if (ov.mask & CUSTOM_STAT_MAX_CANS)         s->maxCans = ov.maxCans;
+	if (ov.mask & CUSTOM_STAT_CANS_TO_BOOST)    s->cansToBoost = ov.cansToBoost;
+	if (ov.mask & CUSTOM_STAT_SPRAY_DELAY)      s->sprayDelay = ov.sprayDelay;
+	if (ov.mask & CUSTOM_STAT_GRAFFITI_STAMINA) s->gStamina = ov.gStamina;
+	if (ov.mask & CUSTOM_STAT_JUMP_DISTANCE)    s->jumpDistance = ov.jumpDistance;
+	if (ov.mask & CUSTOM_STAT_JUMP_FRAMES)      s->jumpFrames = ov.jumpFrames;
+	if (ov.mask & CUSTOM_STAT_AIR_ACCEL)        s->airAccel = ov.airAccel;
+	if (ov.mask & CUSTOM_STAT_AIR_BRAKE)        s->airBrake = ov.airBrake;
+	if (ov.mask & CUSTOM_STAT_AIR_TRICK_SPEED)  s->airTrickSpeed = ov.airTrickSpeed;
+	if (ov.mask & CUSTOM_STAT_GRIND_MULTIPLIER) s->grindWallrideStartSpeedMultiplier = ov.grindMultiplier;
+	for (int m = 0; m < 2; m++) {
+		if (ov.mask & CUSTOM_STAT_MAX_SPEED)   s->move[m].maxSkateSpeed = ov.maxSkateSpeed;
+		if (ov.mask & CUSTOM_STAT_BOOST_SPEED) s->move[m].boostSpeed = ov.boostSpeed;
+		if (ov.mask & CUSTOM_STAT_TURN_BASE)   s->move[m].turnBase = ov.turnBase;
+		if (ov.mask & CUSTOM_STAT_RAIL_RADIUS) s->move[m].railSearchRadius = ov.railSearchRadius;
+	}
+	// Apply normal-movement stats to move[0], preserving move[1]'s invincibility speed/accel/handling bonus.
+	if (ov.mask & CUSTOM_STAT_FLAT_SPEED) {
+		s->move[0].flatSkateSpeed = ov.flatSkateSpeed;
+		float invFlat = ov.flatSkateSpeed * 1.43f;
+		if (invFlat > s->move[1].flatSkateSpeed) s->move[1].flatSkateSpeed = invFlat;
+	}
+	if (ov.mask & CUSTOM_STAT_ACCEL) {
+		s->move[0].skateAccel = ov.skateAccel;
+		float invAccel = ov.skateAccel * 1.6f;
+		if (invAccel > s->move[1].skateAccel) s->move[1].skateAccel = invAccel;
+	}
+	if (ov.mask & CUSTOM_STAT_CORNERING) {
+		s->move[0].cornering = ov.cornering;
+		if (ov.cornering > s->move[1].cornering) s->move[1].cornering = ov.cornering;
+	}
+	if (ov.mask & CUSTOM_STAT_UPHILL_LOSS) s->move[0].uphillSpeedLoss = ov.uphillSpeedLoss;
+	if (ov.mask & CUSTOM_STAT_TURN_SPREAD) s->move[0].turnSpread = ov.turnSpread;
+}
 #include "../../MUSASHI/MMath.hpp"
 #include "PlayerTick.hpp"
 
@@ -125,8 +182,16 @@ CPlayer::CPlayer(CActBase * lpParent, eACTID ActID, eACTFLAG Flags, PlayerSetup 
 		if (this->cans > this->cansMax) {
 			this->cans = this->cansMax;
 		}
-		if ((int)g_lpActMan->GetGlobal((eGLOBAL)(this->charID + eGLOBAL_SOMESTAMINA_BASE)) != -1) {
-			this->stamina = g_lpActMan->GetGlobal((eGLOBAL)(this->charID + eGLOBAL_SOMESTAMINA_BASE));
+		if (this->charID < CUSTOM_CHAR_BASE_ID) {
+			if ((int)g_lpActMan->GetGlobal((eGLOBAL)(this->charID + eGLOBAL_SOMESTAMINA_BASE)) != -1) {
+				this->stamina = g_lpActMan->GetGlobal((eGLOBAL)(this->charID + eGLOBAL_SOMESTAMINA_BASE));
+			}
+		} else {
+			EnsureCustomStaminaInit();
+			UINT idx = this->charID - CUSTOM_CHAR_BASE_ID;
+			if (idx < CUSTOM_CHAR_MAX && s_customStamina[idx] != -1) {
+				this->stamina = s_customStamina[idx];
+			}
 		}
 		if (this->stamina == 0) {
 			this->stamina = 1;
@@ -283,14 +348,31 @@ CPlayer::CPlayer(CActBase * lpParent, eACTID ActID, eACTFLAG Flags, PlayerSetup 
 	this->ballRibbon = (eACTID)g_lpActMan->GetFreeActionID(eACTID_BALLRIBBON_MIN, eACTID_BALLRIBBON_MAX);
 	MakeRibbon(this, this->ballRibbon, (TrailParam *)&param);
 
+#if JET2_MOD_CHARACTERS
+	DWORD customTrailColour = (this->charID >= CUSTOM_CHAR_BASE_ID) ? HostCustomCharTrailColor((int)this->charID) : 0;
+#else
+	DWORD customTrailColour = 0;
+#endif
 	memset(&param, 0, sizeof(param));
 	points = this->attachPoints;
-	param.position.x = (points[15].position.x + points[16].position.x) * 0.5f;
-	param.position.y = (points[15].position.y + points[16].position.y) * 0.5f;
-	param.position.z = (points[15].position.z + points[16].position.z) * 0.5f;
-	param.width = vDist(&points[15].position, &points[16].position) * 0.5f;
+#if JET2_MOD_CHARACTERS
+	if (this->charID >= CUSTOM_CHAR_BASE_ID) {
+		// Anchor directly at the back of the left foot bone (bone 7) instead of the base character's
+		// rollerblade exhaust offset (which floats 2+ units behind normal shoes).
+		param.position.x = 0.0f;
+		param.position.y = -0.55f;
+		param.position.z = 0.55f;
+		param.width = 0.35f;
+	} else
+#endif
+	{
+		param.position.x = (points[15].position.x + points[16].position.x) * 0.5f;
+		param.position.y = (points[15].position.y + points[16].position.y) * 0.5f;
+		param.position.z = (points[15].position.z + points[16].position.z) * 0.5f;
+		param.width = vDist(&points[15].position, &points[16].position) * 0.5f;
+	}
 	param.maxPoints = 30;
-	param.colour = -1;
+	param.colour = customTrailColour ? (int)customTrailColour : -1;
 	param.texFile = FileGet(eFILETYPE_CURRENT_PLAYER, this->charID, 5, 0);
 	param.alphaStart = 0.0f;
 	param.acrossFirst_MAYBE = 0.0f;
@@ -301,12 +383,23 @@ CPlayer::CPlayer(CActBase * lpParent, eACTID ActID, eACTFLAG Flags, PlayerSetup 
 
 	memset(&param, 0, sizeof(param));
 	points = this->attachPoints;
-	param.position.x = (points[17].position.x + points[18].position.x) * 0.5f;
-	param.position.y = (points[17].position.y + points[18].position.y) * 0.5f;
-	param.position.z = (points[17].position.z + points[18].position.z) * 0.5f;
-	param.width = vDist(&points[17].position, &points[18].position) * 0.5f;
+#if JET2_MOD_CHARACTERS
+	if (this->charID >= CUSTOM_CHAR_BASE_ID) {
+		// Anchor directly at the back of the right foot bone (bone 4).
+		param.position.x = 0.0f;
+		param.position.y = -0.55f;
+		param.position.z = 0.55f;
+		param.width = 0.35f;
+	} else
+#endif
+	{
+		param.position.x = (points[17].position.x + points[18].position.x) * 0.5f;
+		param.position.y = (points[17].position.y + points[18].position.y) * 0.5f;
+		param.position.z = (points[17].position.z + points[18].position.z) * 0.5f;
+		param.width = vDist(&points[17].position, &points[18].position) * 0.5f;
+	}
 	param.maxPoints = 30;
-	param.colour = -1;
+	param.colour = customTrailColour ? (int)customTrailColour : -1;
 	param.texFile = FileGet(eFILETYPE_CURRENT_PLAYER, this->charID, 5, 0);
 	param.alphaStart = 0.0f;
 	param.acrossFirst_MAYBE = 0.0f;
@@ -359,6 +452,9 @@ CPlayer::~CPlayer() {
 	if (this->colliderCylinder1 != NULL) {
 		g_collisionManager.freeCollider(this->colliderCylinder1);
 	}
+#if JET2_MOD_CHARACTERS
+	FreeCustomSprings(this);
+#endif
 	for (int i = 0; i < 10; i++) {
 		delete this->partObjects[i];
 	}
@@ -368,7 +464,13 @@ CPlayer::~CPlayer() {
 	g_lpTagManager.RemoveTag(this->backTagId);
 	if (this->controllerIndex == 0 && this->cameraActID != eACTID_NOTINDEXED) {
 		g_lpActMan->SetGlobal(eGLOBAL_SAVEDCANCOUNT, this->cans);
-		g_lpActMan->SetGlobal((eGLOBAL)(this->charID + 0x151), this->stamina);
+		if (this->charID < CUSTOM_CHAR_BASE_ID) {
+			g_lpActMan->SetGlobal((eGLOBAL)(this->charID + 0x151), this->stamina);
+		} else {
+			EnsureCustomStaminaInit();
+			UINT idx = this->charID - CUSTOM_CHAR_BASE_ID;
+			if (idx < CUSTOM_CHAR_MAX) s_customStamina[idx] = this->stamina;
+		}
 	}
 }
 
@@ -1059,6 +1161,12 @@ void CPlayer::DrawPlayer(unsigned phase) {
 	RotateX(this->someAngleYZ);
 	RotateZ(this->someAngleXY);
 	RotateY(this->someAngleXZ + 0x8000);
+	if (this->charID >= CUSTOM_CHAR_BASE_ID) {
+		float yo = HostCustomCharYOffset((int)this->charID);
+		if (yo != 0.0f) SetTranslateTransformed(0.0f, yo, 0.0f);
+		float cs = HostCustomCharScale((int)this->charID);
+		if (cs != 1.0f) Scale(cs, cs, cs);
+	}
 	this->model(this->modelIndex)->Animate(this->pose, 0.0f);
 	{
 		D3DVECTOR p;
@@ -1091,6 +1199,14 @@ void CPlayer::DrawPlayer(unsigned phase) {
 			RotateX(this->someAngleYZ);
 			RotateZ(this->someAngleXY);
 			RotateY(this->someAngleXZ + 0x8000);
+#if JET2_MOD_CHARACTERS
+			if (this->charID >= CUSTOM_CHAR_BASE_ID) {
+				float yo = HostCustomCharYOffset((int)this->charID);
+				if (yo != 0.0f) SetTranslateTransformed(0.0f, yo, 0.0f);
+				float cs = HostCustomCharScale((int)this->charID);
+				if (cs != 1.0f) Scale(cs, cs, cs);
+			}
+#endif
 			if (this->modelVisible) {
 				this->model(this->modelIndex)->alphaOverride = fade;
 				this->SetModelColour((ModelNode *)this->model(this->modelIndex)->secondMesh, this->modelColour);
@@ -1191,6 +1307,11 @@ void CPlayer::DrawPlayer(unsigned phase) {
 						this->SetModelColour((ModelNode *)this->partObjects[i]->model->secondMesh, (DWORD)-1);
 					}
 				}
+#if JET2_MOD_CHARACTERS
+				if (this->charID >= CUSTOM_CHAR_BASE_ID) {
+					DrawCustomSprings(this, fade);
+				}
+#endif
 				if (g_alphaBlendEnabled != blend) {
 					g_alphaBlendEnabled = blend;
 					g_pMGameGLInterface->setAlphaBlendEnabled(blend);
@@ -1240,7 +1361,7 @@ void CPlayer::DrawPlayer(unsigned phase) {
 				GS_LERP(scale, GST_GIZA_CAMANG_XA, GST_GIZA_CAMANG_NR, GST_GIZA_CAMANG_XR, GST_GIZA_MESH);
 			}
 			scale = scale * this->streakIntensity_MAYBE * v.z * dist;
-			if (this->modelVisible && scale > 0.0f && (getMissionFlags5Inverted() & 0x200)) {
+			if (this->modelVisible && this->shadowModel != NULL && scale > 0.0f && (getMissionFlags5Inverted() & 0x200)) {
 				TransformNormal((float *)&this->shadowModel->shadowDirection, (float *)&this->moveVector);
 				this->shadowModel->shaderValues[2] = scale;
 				this->shadowModel->alphaOverride = fade;

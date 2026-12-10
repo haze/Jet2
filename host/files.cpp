@@ -39,8 +39,15 @@ static const std::wstring & DataFolder() {
 std::wstring HostDataFolder() { return DataFolder(); }
 
 std::wstring HostCustomMusicFile(int n);   // host/music.cpp
+#if JET2_MOD_CHARACTERS
+std::wstring HostCustomCharFile(const char * subpath);   // host/characters.cpp
+#endif
 
 static std::wstring Translate(const char * name) {
+#if JET2_MOD_CHARACTERS
+	// port: custom character assets, D:\$custom\char\<N>\<kind> (host/characters.cpp)
+	if (!_strnicmp(name, "D:\\$custom\\char\\", 16)) return HostCustomCharFile(name + 16);
+#endif
 	// port: a custom song, D:\$custom\N.adx, is the cache file of song N (host/music.cpp)
 	if (!_strnicmp(name, "D:\\$custom\\", 11)) return HostCustomMusicFile(atoi(name + 11));
 	if (name[0] && name[1] == ':') {

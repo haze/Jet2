@@ -2,12 +2,16 @@
 // JSRF_START="chapter,mission,character": past the logos and the title straight into that mission, the way New Game
 // goes into chapter 1, mission 1 with Yoyo. Missions are Media\Mission\mssnCCMM.bin (1,0 the Garage, 1,10 Dogenzaka
 // Hill, 1,20 Shibuya Terminal); characters 0 Beat, 1 Corn, 2 Gum, 3 Combo, 4 Rhyth, 5 Soda, 6 Yoyo.
+#include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "host.h"
 #include "video.h"
 #include "net.h"
+#if JET2_MOD_CHARACTERS
+#include "characters.h"
+#endif
 
 struct CActBase;
 enum eGLOBAL {};
@@ -62,8 +66,30 @@ extern "C" void HostStartOnline(int mission) {
 	if (const char * test = getenv("JSRF_NET_MISSION")) s_startMission = atoi(test);
 }
 
+// --freeroam [mission] on the command line, or JSRF_START=freeroam[,mission]:
+// boots past logos and title straight into chapter 9 character select (mission 97)
+// with all characters, stages, and graffiti unlocked.
+static bool ParseFreeRoam(const char * envValue, int * outMission) {
+	if (envValue && !strncmp(envValue, "freeroam", 8) && (envValue[8] == '\0' || envValue[8] == ',')) {
+		*outMission = envValue[8] == ',' ? atoi(envValue + 9) : 0;
+		return true;
+	}
+	const char * cmd = GetCommandLineA();
+	if (const char * p = cmd ? strstr(cmd, "--freeroam") : nullptr) {
+		p += 10;
+		if (*p == '\0' || *p == ' ' || *p == '\t' || *p == '=') {
+			while (*p == ' ' || *p == '\t' || *p == '=') p++;
+			*outMission = (*p >= '0' && *p <= '9') ? atoi(p) : 0;
+			return true;
+		}
+	}
+	return false;
+}
+
 void HostSkipToMission() {
 	static const char * value = getenv("JSRF_START");
+	static int freeRoamMission = 0;
+	static bool freeRoam = ParseFreeRoam(value, &freeRoamMission);
 	static int step = 0, chapter = 1, mission = 0, character = 6;
 	if (net::Session()) { NetFlow(); return; }
 	if (s_startOnline && g_lpActMan) {
@@ -101,19 +127,49 @@ void HostSkipToMission() {
 		}
 		HostLog("test: leaving for the garage's menu");
 	}
-	if (!value || step == 2 || !g_lpActMan) return;
+	if ((!value && !freeRoam) || step == 2 || !g_lpActMan) return;
 	CActBase * sequence = g_lpActMan->GetAction((eACTID)0);
 	if (!sequence) return;
 	int & method = *HostSequenceMethod(sequence);
-	if (!strcmp(value, "title")) {
+	if (value && !strcmp(value, "title")) {
 		if (method == SEQUENCE_LOADLOGOS) {
 			method = SEQUENCE_WAITLOGOS;
 			step = 2;
 		}
 		return;
 	}
+	if (freeRoam) {
+		if (step == 0 && method == SEQUENCE_LOADLOGOS) {
+			g_lpActMan->SetGlobal((eGLOBAL)GLOBAL_TITLEMENUSELECTION, 0);
+			method = SEQUENCE_HANDLETITLEMENU;
+			step = 1;
+		} else if (step == 1 && method == SEQUENCE_STORYMISSION) {
+			HostNetWorld();
+			g_lpActMan->SetGlobal((eGLOBAL)GLOBAL_CHAPTER, 9);
+			g_lpActMan->SetGlobal((eGLOBAL)GLOBAL_MISSION, 97);
+			g_lpActMan->SetGlobal((eGLOBAL)GLOBAL_MENUMISSION, freeRoamMission);
+			g_lpActMan->SetGlobal((eGLOBAL)GLOBAL_SPAWNPOS, 0);
+			g_lpActMan->SetGlobal((eGLOBAL)GLOBAL_CHARID_P1, 0xFFFFFFFF);
+			HostLog("starting free roam character select (mission %d)", freeRoamMission);
+			step = 2;
+		}
+		return;
+	}
 	if (step == 0 && method == SEQUENCE_LOADLOGOS) {
-		sscanf(value, "%d,%d,%d", &chapter, &mission, &character);
+		char charToken[128] = "";
+		if (sscanf(value, "%d,%d,%127[^\r\n]", &chapter, &mission, charToken) == 3 && charToken[0]) {
+			char * end = nullptr;
+			long num = strtol(charToken, &end, 10);
+			if (end && *end == '\0') {
+				character = (int)num;
+			}
+#if JET2_MOD_CHARACTERS
+			else {
+				int resolved = HostCustomCharResolveName(charToken);
+				if (resolved >= 0) character = resolved;
+			}
+#endif
+		}
 		g_lpActMan->SetGlobal((eGLOBAL)GLOBAL_TITLEMENUSELECTION, 0);
 		method = SEQUENCE_HANDLETITLEMENU;
 		step = 1;

@@ -37,6 +37,7 @@ constructor.
 #include "CMission.hpp"
 #include "../Event/EventPlayerTypes.hpp"  // CopSpawnData
 #include "../Core/TickRate.hpp"
+#include "../Core/CustomCharacters.hpp"
 #include "CProgress.hpp"
 #include "../Player/CPlayer.hpp"  // CPlayerInput, CPlayer
 #include "CTalkEvent.hpp"  // PlayerCamera
@@ -5081,11 +5082,53 @@ void CMission::FillMissionStats(MissionStats * out) {
 UINT CMission::populateSomeCharIdArray(ePLAYERCHARID * buf) {
 	UINT count = 0;
 	ePLAYERCHARID current = (ePLAYERCHARID)g_lpActMan->GetGlobal(eGLOBAL_CHARID_P1);
+	int customCount = HostCustomCharCount();
+	if (customCount > 0) {
+		// Build the combined carousel order: unlocked vanilla characters in charIds order,
+		// followed by custom characters 24..24+customCount-1.
+		ePLAYERCHARID order[24 + CUSTOM_CHAR_MAX];
+		UINT total = 0;
+		for (UINT i = 0; i < 32; i++) {
+			if (!g_SaveData.IsCharacterUnlocked(charIds[i])) continue;
+			UINT k;
+			for (k = 0; k < total; k++) {
+				if (order[k] == charIds[i]) break;
+			}
+			if (k == total) order[total++] = charIds[i];
+		}
+		for (int c = 0; c < customCount; c++) {
+			order[total++] = (ePLAYERCHARID)(CUSTOM_CHAR_BASE_ID + c);
+		}
+		if (total == 0) return 0;
+		UINT start = 0;
+		for (UINT i = 0; i < total; i++) {
+			if (order[i] == current) {
+				start = i;
+				break;
+			}
+		}
+		for (UINT n = 0; n < 5 && count < 9; n++) {
+			ePLAYERCHARID ch = order[(start + n) % total];
+			UINT k;
+			for (k = 0; k < count; k++) if (buf[k] == ch) break;
+			if (k == count) buf[count++] = ch;
+		}
+		for (UINT n = 1; n <= 4 && count < 9; n++) {
+			ePLAYERCHARID ch = order[(start + total * 4 - n) % total];
+			UINT k;
+			for (k = 0; k < count; k++) if (buf[k] == ch) break;
+			if (k == count) buf[count++] = ch;
+		}
+		return count;
+	}
 	UINT start;
 	for (start = 0; start < 32; start++) {
 		if (charIds[start] == current) {
 			break;
 		}
+	}
+	if (start >= 32) {
+		start = 0;
 	}
 	UINT up = start - 1;
 	for (UINT n = 0; n < 5; n++) {
@@ -6559,9 +6602,37 @@ void CMissionManager::DrawListDefault(unsigned phase) {
 // slot of the character in global 0xD (player 1's), or slot 0. Inline: it is
 // compiled when runNonblockingCmd needs it, and the scalar deleting destructor
 // behind it waits for the destructor.
+static OffCnt * s_ownedCharPreviews = NULL;
+
 inline CCharacterSelect::CCharacterSelect(CActBase * lpParent, eACTID ActID, eACTFLAG ActFlag, OffCnt * charPreviewList, Coordinates * coords, void * playerPaths1, void * playerPaths2, void * playerPaths3)
 	: CActBase(lpParent, ActID, ActFlag) {
-	charPreviews = charPreviewList;
+	int customCount = HostCustomCharCount();
+	if (customCount > 0 && charPreviewList != NULL && charPreviewList->count > 0) {
+		UINT origCount = charPreviewList->count;
+		CharPreview * src = (CharPreview *)charPreviewList->offset.p;
+		CharPreview * dst = (CharPreview *)operator new((origCount + (UINT)customCount) * sizeof(CharPreview));
+		memcpy(dst, src, origCount * sizeof(CharPreview));
+		for (int k = 0; k < customCount; k++) {
+			DWORD customId = (DWORD)(CUSTOM_CHAR_BASE_ID + k);
+			DWORD baseId = (DWORD)HostCustomCharBaseId((int)customId);
+			UINT baseIdx = 0;
+			for (UINT j = 0; j < origCount; j++) {
+				if (src[j].charId == baseId) {
+					baseIdx = j;
+					break;
+				}
+			}
+			dst[origCount + (UINT)k] = src[baseIdx];
+			dst[origCount + (UINT)k].charId = customId;
+		}
+		OffCnt * ext = (OffCnt *)operator new(sizeof(OffCnt));
+		ext->count = origCount + (UINT)customCount;
+		ext->offset.p = dst;
+		charPreviews = ext;
+		s_ownedCharPreviews = ext;
+	} else {
+		charPreviews = charPreviewList;
+	}
 	this->coords = coords;
 	playerPaths[0] = playerPaths1;
 	playerPaths[1] = playerPaths2;
@@ -6608,6 +6679,11 @@ inline CCharacterSelect::CCharacterSelect(CActBase * lpParent, eACTID ActID, eAC
 // Status: matching
 // Frees the selection tables.
 CCharacterSelect::~CCharacterSelect() {
+	if (charPreviews != NULL && charPreviews == s_ownedCharPreviews) {
+		operator delete(s_ownedCharPreviews->offset.p);
+		operator delete(s_ownedCharPreviews);
+		s_ownedCharPreviews = NULL;
+	}
 	delete someIndices;
 	delete initializedToAllNegOne2;
 	delete initializedToAllNegOne3;
@@ -6619,9 +6695,57 @@ CCharacterSelect::~CCharacterSelect() {
 // Steps 0 to 3: follows the highlighted character (global 0x1AD is 1 while
 // the previews of the new one are loading), lists the character files not yet
 // loaded and queues and creates them one at a time.
+#if JET2_MOD_CHARACTERS
+static UINT s_outfitReloadCharId = 0;
+static eACTID s_outfitReloadWaitInput = (eACTID)-1;
+static eACTID s_outfitReloadWaitPlayer = (eACTID)-1;
+static int s_outfitReloadWaitTicks = 0;
+void RequestCustomCharOutfitReload(UINT charId) { s_outfitReloadCharId = charId; }
+#endif
+
 void CCharacterSelect::Exec0Default() {
 	switch (loadStep) {
 	case 0: {
+#if JET2_MOD_CHARACTERS
+		if (s_outfitReloadCharId != 0) {
+			UINT cid = s_outfitReloadCharId;
+			s_outfitReloadCharId = 0;
+			s_outfitReloadWaitInput = (eACTID)-1;
+			s_outfitReloadWaitPlayer = (eACTID)-1;
+			// Delete both the CPlayerInput action AND its linked CPlayer action immediately,
+			// across any preview slot holding `cid`, so no CPlayer can draw freed vertex buffers.
+			for (UINT si = 0; si < charCount; si++) {
+				if (initializedToAllNegOne2[si] < 0) continue;
+				UINT slotCid = ((CharPreview *)charPreviews->offset.p)[someIndices[si]].charId;
+				if (si != someCounter && slotCid != cid) continue;
+				int pslot = initializedToAllNegOne2[si];
+				eACTID inputId = (eACTID)(pslot + eACTID_SOMEPLAYERSTATE_MIN);
+				CActBase * player = g_lpActMan->GetAction(inputId);
+				if (player != NULL) {
+					eACTID childId = ((CPlayerInput *)player)->childActID;
+					CActBase * linked = g_lpActMan->GetAction(childId);
+					if (linked != NULL) {
+						linked->SetDelete(linked);
+						linked->SetDeleteChild(linked->m_lpChild);
+						s_outfitReloadWaitPlayer = childId;
+					}
+					player->SetDelete(player);
+					player->SetDeleteChild(player->m_lpChild);
+					s_outfitReloadWaitInput = inputId;
+				}
+				g_lpActMan->SetGlobal((eGLOBAL)(pslot + eGLOBAL_SOMEPERPLAYERALLOCATEDMEMBER), 0);
+				initializedToAllNegOne2[si] = -1;
+				initializedToAllNegOne1[si] = -1;
+			}
+			pendingChars[0] = cid;
+			pendingCount = 1;
+			pendingIndex = 0;
+			s_outfitReloadWaitTicks = 2;
+			g_lpActMan->SetGlobal((eGLOBAL)0x1AD, 1);
+			loadStep = 10;
+			break;
+		}
+#endif
 		UINT selected = FindSelectedSlot();
 		if (someCounter != selected) {
 			someCounter = selected;
@@ -6656,6 +6780,42 @@ void CCharacterSelect::Exec0Default() {
 			loadStep = 2;
 		}
 		break;
+#if JET2_MOD_CHARACTERS
+	case 10:
+		// Wait until both CPlayerInput and its linked CPlayer have been destroyed by CActMan
+		// before freeing the old outfit's model.dat vertex buffers.
+		if (s_outfitReloadWaitTicks > 0) {
+			s_outfitReloadWaitTicks--;
+			break;
+		}
+		if (s_outfitReloadWaitInput != (eACTID)-1 && g_lpActMan->GetAction(s_outfitReloadWaitInput) != NULL) {
+			break;
+		}
+		if (s_outfitReloadWaitPlayer != (eACTID)-1 && g_lpActMan->GetAction(s_outfitReloadWaitPlayer) != NULL) {
+			break;
+		}
+		s_outfitReloadWaitInput = (eACTID)-1;
+		s_outfitReloadWaitPlayer = (eACTID)-1;
+		loadStep = 11;
+		break;
+	case 11:
+		g_ResourceManager.FreeResource(eRESTYPE_CHARACTER, pendingChars[0]);
+		loadStep = 12;
+		break;
+	case 12:
+		if (!IsReadPending() && FileQueue(eFILETYPE_PLAYER, pendingChars[0])) {
+			loadStep = 13;
+		}
+		break;
+	case 13:
+		if (FileCheck(eFILETYPE_PLAYER, pendingChars[0])) {
+			g_ResourceManager.CreateResource(eRESTYPE_CHARACTER, pendingChars[0]);
+			RebuildSlotTables(someCounter);
+			g_lpActMan->SetGlobal((eGLOBAL)0x1AD, 0);
+			loadStep = 0;
+		}
+		break;
+#endif
 	}
 }
 
@@ -7127,9 +7287,10 @@ void CharPreviewTexture::Exec0Default() {
 		in.direction.z = 1.0f;
 		in.roll    = 0x3555;
 		in.fov    = 0;
-		if (lpMiscFile != NULL) {
-			SampleCameraAnim(&in, (CameraAnim *)lpMiscFile, cameraFrame, &out);
-			AdvanceFrame((CameraAnim *)lpMiscFile, &cameraFrame, g_tickStep, 0);
+		void * misc = FileGet(eFILETYPE_MISC, 0, 5, 3);
+		if (misc != NULL) {
+			SampleCameraAnim(&in, (CameraAnim *)misc, cameraFrame, &out);
+			AdvanceFrame((CameraAnim *)misc, &cameraFrame, g_tickStep, 0);
 		} else {
 			out = in;
 		}
@@ -7181,9 +7342,10 @@ void CharPreviewView::Exec0Default() {
 		in.direction.z = 1.0f;
 		in.roll    = 0x3555;
 		in.fov    = 0;
-		if (lpMiscFile != NULL) {
-			SampleCameraAnim(&in, (CameraAnim *)lpMiscFile, cameraFrame, &out);
-			AdvanceFrame((CameraAnim *)lpMiscFile, &cameraFrame, g_tickStep, 0);
+		void * misc = FileGet(eFILETYPE_MISC, 0, 5, 2);
+		if (misc != NULL) {
+			SampleCameraAnim(&in, (CameraAnim *)misc, cameraFrame, &out);
+			AdvanceFrame((CameraAnim *)misc, &cameraFrame, g_tickStep, 0);
 		} else {
 			out = in;
 		}

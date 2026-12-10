@@ -23,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 PORT = Path(__file__).resolve().parent
-JET2 = PORT / 'Jet2Decomp'
+JET2 = Path(os.environ['JET2_DECOMP']) if os.environ.get('JET2_DECOMP') and not (PORT / 'Jet2Decomp/src').is_dir() else PORT / 'Jet2Decomp'
 BUILD = PORT / 'build'
 HOST = PORT / 'host'
 VULKAN_HEADERS = PORT / '.local/vulkan-headers/include'
@@ -40,20 +40,51 @@ INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', re.M)
 COMPILE_FLAGS = re.compile(r'^[ \t]*(?://|;)[ \t]*CompileFlags:[ \t]*(.+?)[ \t]*$', re.M)
 VS = Path(r'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools')
 VCVARS = VS / r'VC\Auxiliary\Build\vcvarsall.bat'
+IS_WIN = sys.platform == 'win32'
+
+
+def winpath(p):
+    if IS_WIN:
+        return str(p)
+    return 'Z:' + str(Path(p).resolve()).replace('/', '\\')
 
 
 def msvc_env():
-    out = subprocess.run(f'"{VCVARS}" x64 >nul && set', shell=True, capture_output=True, text=True, cwd='C:/').stdout
-    env = dict(l.split('=', 1) for l in out.splitlines() if '=' in l)
+    if IS_WIN:
+        out = subprocess.run(f'"{VCVARS}" x64 >nul && set', shell=True, capture_output=True, text=True, cwd='C:/').stdout
+        env = dict(l.split('=', 1) for l in out.splitlines() if '=' in l)
+    else:
+        msvc_dir = Path(os.environ.get('MSVC_WINE_DIR', str(PORT / '.local/msvc')))
+        msvcenv = msvc_dir / 'bin/x64/msvcenv.sh'
+        if not msvcenv.exists():
+            sys.exit(f'{msvcenv} is missing: run jet2-setup-msvc inside nix develop')
+        cmd = f'source "{msvcenv}" && export BINDIR SDKBINDIR && env'
+        out = subprocess.run(['bash', '-c', cmd], capture_output=True, text=True, check=True).stdout
+        env = dict(l.split('=', 1) for l in out.splitlines() if '=' in l)
+        env['DISPLAY'] = ''
+        env['WINEDEBUG'] = '-all'
+        env['WINEDLLOVERRIDES'] = 'mscoree,mshtml=;vcruntime140=n;vcruntime140_1=n'
     for name in ('LINK', 'CL'):
         env.pop(name, None)
     return env
 
 
+def resolve_tool(env, name):
+    if IS_WIN:
+        path = next(v for k, v in env.items() if k.upper() == 'PATH')
+        return [shutil.which(name, path=path)]
+    exe_name = name if name.lower().endswith('.exe') else name + '.exe'
+    for d in (env.get('BINDIR', ''), env.get('SDKBINDIR', '')):
+        if d:
+            cand = Path(d) / exe_name
+            if cand.exists():
+                return ['wine', str(cand)]
+    sys.exit(f'MSVC tool not found in msvc-wine: {name}')
+
+
 def run(env, args, **kw):
-    path = next(v for k, v in env.items() if k.upper() == 'PATH')
-    exe = shutil.which(args[0], path=path)
-    return subprocess.run([exe, *args[1:]], env=env, capture_output=True, text=True, errors='replace', **kw)
+    cmd = [*resolve_tool(env, args[0]), *args[1:]]
+    return subprocess.run(cmd, env=env, capture_output=True, text=True, errors='replace', **kw)
 
 
 def setup_xdk(path):
@@ -344,18 +375,44 @@ X64_CL = ['/Zc:wchar_t-', '/Zc:forScope-', '/permissive', '/GS-', '/Zc:threadSaf
           '/wd4311', '/wd4312', '/wd4302', '/wd4267', '/wd4244', '/wd4996']
 
 
-def compile_game(env):
+def fix_ptr32_relocs(obj_path):
+    """MSVC 19.52+ emits IMAGE_REL_AMD64_ADDR64 (1) for some __ptr32 static initializers at the end of a section,
+    causing LNK1430 when vaddr + 8 > section_size. Fix those 4-byte tail relocations to IMAGE_REL_AMD64_ADDR32 (2)."""
+    import struct
+    data = bytearray(obj_path.read_bytes())
+    if len(data) < 20:
+        return
+    machine, nsec = struct.unpack_from('<HH', data, 0)
+    if machine != 0x8664:
+        return
+    changed = False
+    for i in range(nsec):
+        off = 20 + i * 40
+        _, _, _, rsize, _, relptr, _, nrel, _, _ = struct.unpack_from('<8sIIIIIIHHI', data, off)
+        if relptr and nrel:
+            for r in range(nrel):
+                ro = relptr + r * 10
+                vaddr, _, rtype = struct.unpack_from('<IIH', data, ro)
+                if rtype == 1 and vaddr + 8 > rsize:
+                    struct.pack_into('<H', data, ro + 8, 2)
+                    changed = True
+    if changed:
+        obj_path.write_bytes(data)
+
+
+def compile_game(env, extra_flags=()):
     """Compiles every game, MUSASHI and CRI unit of build/src, C and C++ by VC7 and assembly by MASM, each with its
     own flags. An object is kept while its unit, the files it includes and its flags are unchanged. Returns the
     objects, in the order of their paths."""
     out = BUILD / 'obj'
     out.mkdir(exist_ok=True)
     xdk64_headers()
-    include = [p for p in env['INCLUDE'].split(';') if p and not re.search(r'[\\/](um|shared|winrt|cppwinrt)[\\/]?$', p)]
+    include = [p for p in env['INCLUDE'].split(';') if p and not re.search(r'[\\/](um|shared|winrt|cppwinrt|km)[\\/]?$', p)]
     # x64/include: the port's own headers for x64 (ptr32.h), searched first
-    cl_env = dict(env, INCLUDE=';'.join([str(X64_FUNCS / 'include')] + include + [str(XDK64)]), TMP=str(out), TEMP=str(out))
+    cl_env = dict(env, INCLUDE=';'.join([winpath(X64_FUNCS / 'include')] + include + [winpath(XDK64)]), TMP=winpath(out), TEMP=winpath(out))
     own_headers = b''.join(f.read_bytes() for f in sorted((X64_FUNCS / 'include').glob('*')))
-    CL = shutil.which('cl', path=next(v for k, v in env.items() if k.upper() == 'PATH'))
+    CL_CMD = resolve_tool(env, 'cl')
+    CL = CL_CMD[-1]
     COMPILER = json.loads((JET2 / 'config/project.json').read_text())['compiler']
     units = sorted(u for u in SHADOW.rglob('*') if u.suffix in ('.cpp', '.c')
                    and u.relative_to(SHADOW).as_posix().startswith(UNITS))
@@ -369,7 +426,7 @@ def compile_game(env):
         # Jet2's game project packs its structures by 4 (flags_game), whatever the unit's own flags say. On x64 the
         # libraries are packed the same: their structures hold pointers, and the game's units and theirs share them
         flags += COMPILER['flags_game'].split()
-        flags += ['/FIptr32.h']
+        flags += ['/FIptr32.h', *extra_flags]
         files = {unit.resolve()} if unit.suffix == '.asm' else closure(unit.resolve(), set())
         digest = hashlib.sha256(json.dumps([CL, *flags]).encode())
         digest.update(own_headers)
@@ -381,19 +438,21 @@ def compile_game(env):
         if obj.exists() and stamp.exists() and stamp.read_text() == key:
             return obj, False
         if unit.suffix == '.asm':
-            r = subprocess.run([str(ML), '/nologo', *flags, f'/Fo{obj}', str(unit)], cwd=unit.parent,
-                               env=dict(os.environ, TMP=str(out), TEMP=str(out)), capture_output=True, text=True,
+            r = subprocess.run([str(ML), '/nologo', *flags, f'/Fo{winpath(obj)}', winpath(unit)], cwd=unit.parent,
+                               env=dict(os.environ, TMP=winpath(out), TEMP=winpath(out)), capture_output=True, text=True,
                                errors='replace')
         else:
-            r = subprocess.run([CL, '/nologo', '/c', '/W3', '/wd4103', *X64_CL, *flags, f'/Fo{obj}', str(unit)],
+            r = subprocess.run([*CL_CMD, '/nologo', '/c', '/W3', '/wd4103', *X64_CL, *flags, f'/Fo{winpath(obj)}', winpath(unit)],
                                cwd=unit.parent, env=cl_env, capture_output=True, text=True, errors='replace')
         if r.returncode:
             obj.unlink(missing_ok=True)
-            return f'{rel}:\n{r.stdout[-3000:]}', False
+            return f'{rel}:\n{(r.stdout + r.stderr)[-3000:]}', False
+        fix_ptr32_relocs(obj)
         stamp.write_text(key)
         return obj, True
 
-    with ThreadPoolExecutor(os.cpu_count()) as pool:
+    workers = os.cpu_count() if IS_WIN else min(os.cpu_count() or 4, 16)
+    with ThreadPoolExecutor(workers) as pool:
         results = list(pool.map(build, units))
     failed = [r for r, _ in results if isinstance(r, str)]
     if failed:
@@ -401,7 +460,7 @@ def compile_game(env):
         sys.exit(f'{len(failed)} of {len(units)} units failed: build/errors.txt')
     built = sum(1 for _, b in results if b)
     print(f'{len(units)} units, {built} compiled')
-    return [str(r) for r, _ in results]
+    return [winpath(r) for r, _ in results]
 
 
 def stub_args(name):
@@ -414,16 +473,42 @@ def stub_args(name):
     return 0
 
 
-def undecorate(name):
-    """The signature a decorated name stands for, without calling conventions and x64's __ptr64: the same
-    function's x86 and x64 names give the same text."""
-    import ctypes
-    buf = ctypes.create_string_buffer(2048)
-    if not ctypes.windll.dbghelp.UnDecorateSymbolName(name.encode(), buf, 2048, 0):
-        return name
-    text = buf.value.decode()
+def _clean_undecorated(text):
     text = re.sub(r'\b(__cdecl|__stdcall|__fastcall|__thiscall|__ptr64)\b', '', text)
     return re.sub(r'\s+', ' ', text).replace(' ,', ',').replace(' )', ')').strip()
+
+
+def undecorate_many(names):
+    """The signature each decorated name stands for, without calling conventions and x64's __ptr64."""
+    unique = list(dict.fromkeys(names))
+    if not unique:
+        return {}
+    if IS_WIN:
+        import ctypes
+        buf = ctypes.create_string_buffer(2048)
+        out = {}
+        for name in unique:
+            if not ctypes.windll.dbghelp.UnDecorateSymbolName(name.encode(), buf, 2048, 0):
+                out[name] = name
+            else:
+                out[name] = _clean_undecorated(buf.value.decode())
+        return out
+    mangled = [n for n in unique if n.startswith('?')]
+    out = {n: n for n in unique}
+    if mangled:
+        r = subprocess.run(['llvm-undname'], input='\n'.join(mangled) + '\n', capture_output=True, text=True, errors='replace')
+        lines = r.stdout.splitlines()
+        i = 0
+        while i < len(lines):
+            key = lines[i].strip()
+            if key in out and i + 1 < len(lines):
+                val = lines[i + 1].strip()
+                if val and not val.startswith('error:'):
+                    out[key] = _clean_undecorated(val)
+                i += 2
+            else:
+                i += 1
+    return out
 
 
 def x64_aliases(missing):
@@ -432,17 +517,21 @@ def x64_aliases(missing):
     the body's found in the names the objects define (the link map's)."""
     text = (SHADOW / 'JSRF/aliases.asm').read_text(encoding='latin-1')
     pairs = re.findall(r'^ALIAS\s*<([^>]+)>\s*=\s*<([^>]+)>', text, re.M)
-    by_sig = {undecorate(m): m for m in missing}
-    defined = {}
+    map_syms = []
     mapfile = BUILD / 'jsrf.map'
     if mapfile.exists():
-        for m in re.finditer(r'^\s*[0-9a-f]{4}:[0-9a-f]+\s+(\S+)', mapfile.read_text(errors='replace'), re.M):
-            defined.setdefault(undecorate(m.group(1)), m.group(1))
+        map_syms = [m.group(1) for m in re.finditer(r'^\s*[0-9a-f]{4}:[0-9a-f]+\s+(\S+)', mapfile.read_text(errors='replace'), re.M)]
+    to_demangle = list(missing) + map_syms + [a for a, _ in pairs if not a.startswith('_')] + [t for _, t in pairs]
+    demangled = undecorate_many(to_demangle)
+    by_sig = {demangled[m]: m for m in missing}
+    defined = {}
+    for sym in map_syms:
+        defined.setdefault(demangled[sym], sym)
     out = []
     for alias, target in pairs:
         # a C name loses x86's underscore
-        sig_a = alias[1:] if alias.startswith('_') else undecorate(alias)
-        sig_t = undecorate(target)
+        sig_a = alias[1:] if alias.startswith('_') else demangled[alias]
+        sig_t = demangled[target]
         a = by_sig.get(sig_a)
         t = defined.get(sig_t)
         if a and t:
@@ -460,9 +549,9 @@ def commons_obj(env):
     src = BUILD / 'commons.c'
     src.write_text('\n'.join(lines) + '\n')
     obj = BUILD / 'commons.obj'
-    r = run(env, ['cl', '/nologo', '/c', f'/Fo{obj}', str(src)])
+    r = run(env, ['cl', '/nologo', '/c', f'/Fo{winpath(obj)}', winpath(src)])
     if r.returncode:
-        sys.exit(r.stdout[-3000:])
+        sys.exit((r.stdout + r.stderr)[-3000:])
     return obj
 
 
@@ -486,9 +575,13 @@ def main():
     parser.add_argument('--xdk', help='the XDK 4361 installation, copied to .local/xdk the first time')
     parser.add_argument('--masm', help='ml.exe of MASM 6.15.8803, copied to .local/masm the first time')
     parser.add_argument('--exe', help='link the game to this name in the repository root (jsrf_music.exe) and build nothing else: a test build beside a jsrf.exe that is running')
+    parser.add_argument('--mod-characters', action='store_true', help='enable the custom character modding framework (JET2_MOD_CHARACTERS=1)')
+    parser.add_argument('--game-only', action='store_true', help='only build jsrf.exe (skip launcher.exe and jet2-server.exe)')
     args = parser.parse_args()
+    game_only = args.game_only
     global EXE
     EXE = args.exe or 'jsrf.exe'
+    mod_define = f'/DJET2_MOD_CHARACTERS={1 if args.mod_characters else 0}'
     if args.xdk:
         setup_xdk(args.xdk)
     if args.masm:
@@ -500,32 +593,51 @@ def main():
     overlaid = sync_shadow()
     if overlaid:
         print(f'{len(overlaid)} files of src/')
-    objs = compile_game(env)
+    objs = compile_game(env, extra_flags=(mod_define,))
     hosts = []
     headers = max([p.stat().st_mtime for p in HOST.glob('*.h')] + [(PORT / 'VERSION').stat().st_mtime])   # (the version is compiled in)
-    host_includes = [f'/I{VULKAN_HEADERS}', f'/I{DXC / "inc"}', f'/I{DLSS / "include"}',
-                     f'/DJET2_VERSION="{(PORT / "VERSION").read_text().strip()}"', *online_defines()]
-    for src in sorted(HOST.glob('*.cpp')):
+    host_includes = [f'/I{winpath(VULKAN_HEADERS)}', f'/I{winpath(DXC / "inc")}', f'/I{winpath(DLSS / "include")}',
+                     f'/DJET2_VERSION="{(PORT / "VERSION").read_text().strip()}"', mod_define, *online_defines()]
+    host_stamp = BUILD / 'host.flags'
+    host_flags_text = '\n'.join(host_includes)
+    force_host = not host_stamp.exists() or host_stamp.read_text() != host_flags_text
+    if force_host:
+        host_stamp.write_text(host_flags_text)
+
+    host_srcs = sorted(HOST.glob('*.cpp'))
+    def build_host(src):
         obj = BUILD / (src.stem + '.obj')
-        if not obj.exists() or obj.stat().st_mtime < max(src.stat().st_mtime, headers):
-            r = run(env, ['cl', '/nologo', '/c', '/O2', '/MT', '/EHsc', '/W3', '/Zi', '/std:c++20', 
-                          '/DWIN32_LEAN_AND_MEAN', '/DNOMINMAX', '/D_CRT_SECURE_NO_WARNINGS', *host_includes, f'/Fo{obj}',
-                          f'/Fd{BUILD / "host.pdb"}', str(src)])
+        if force_host or not obj.exists() or obj.stat().st_mtime < max(src.stat().st_mtime, headers):
+            # /Z7 embeds debug info in each .obj so parallel cl.exe workers never contend on a shared host.pdb
+            r = run(env, ['cl', '/nologo', '/c', '/O2', '/MT', '/EHsc', '/W3', '/Z7', '/std:c++20',
+                          '/DWIN32_LEAN_AND_MEAN', '/DNOMINMAX', '/D_CRT_SECURE_NO_WARNINGS', *host_includes,
+                          f'/Fo{winpath(obj)}', winpath(src)])
             if r.returncode:
-                print(r.stdout)
                 obj.unlink(missing_ok=True)
-                sys.exit(1)
-        hosts.append(str(obj))
+                return f'{src.name}:\n{r.stdout + r.stderr}', None
+            return None, winpath(obj)
+        return None, winpath(obj)
+
+    host_workers = os.cpu_count() if IS_WIN else min(os.cpu_count() or 4, 16)
+    with ThreadPoolExecutor(host_workers) as pool:
+        host_results = list(pool.map(build_host, host_srcs))
+    for err, obj_path in host_results:
+        if err:
+            print(err)
+            sys.exit(1)
+        hosts.append(obj_path)
+
     for src in sorted(HOST.glob('*.asm')):
         obj = BUILD / (src.stem + '_asm.obj')
-        r = run(env, ['ml64', '/nologo', '/c', '/Cx', f'/Fo{obj}', str(src)], cwd=BUILD)
-        if r.returncode:
-            sys.exit(r.stdout[-3000:])
-        hosts.append(str(obj))
+        if not obj.exists() or obj.stat().st_mtime < src.stat().st_mtime:
+            r = run(env, ['ml64', '/nologo', '/c', '/Cx', f'/Fo{winpath(obj)}', winpath(src)], cwd=BUILD)
+            if r.returncode:
+                sys.exit((r.stdout + r.stderr)[-3000:])
+        hosts.append(winpath(obj))
     libs = ['libcmt.lib', 'libcpmt.lib', 'libvcruntime.lib', 'libucrt.lib', 'legacy_stdio_definitions.lib',
             'kernel32.lib', 'user32.lib', 'gdi32.lib', 'ole32.lib', 'winmm.lib', 'd3d11.lib', 'dxgi.lib',
             'd3dcompiler.lib', 'ntdll.lib', 'xaudio2.lib', 'dbghelp.lib', 'advapi32.lib', 'windowscodecs.lib',
-            'd3d12.lib', 'ws2_32.lib', 'bcrypt.lib', 'winhttp.lib', 'iphlpapi.lib', str(DLSS / 'lib/Windows_x86_64/x64/nvsdk_ngx_s.lib')]
+            'd3d12.lib', 'ws2_32.lib', 'bcrypt.lib', 'winhttp.lib', 'iphlpapi.lib', winpath(DLSS / 'lib/Windows_x86_64/x64/nvsdk_ngx_s.lib')]
     # The game keeps pointers in 32-bit fields: the image is low, and everything the game is handed is allocated
     # below 2 GB by the host (host/lowmem.cpp), which holds that space for it. The rest of the process (the graphics
     # driver, Windows' libraries) has the 64-bit address space above. The game has no console (/subsystem:windows):
@@ -534,12 +646,12 @@ def main():
     args = ['/nologo', '/machine:x64', '/subsystem:windows', '/entry:mainCRTStartup', '/incremental:no', '/force:multiple',
             '/largeaddressaware', '/delayload:d3d12.dll', 'delayimp.lib', '/highentropyva:no', '/dynamicbase:no', '/base:0x400000', '/debug', *[f'/nodefaultlib:{n}' for n in ('libc.lib', 'libcp.lib', 'xapilib.lib', 'xboxkrnl.lib',
             'd3d8.lib', 'd3dx8.lib', 'dsound.lib', 'xgraphics.lib', 'xbdm.lib', 'uuid.lib', 'oldnames.lib')], '/ignore:4006,4088,4075,4099,4217,4286', '/nxcompat:no',
-            f'/out:{PORT / EXE}', f'/pdb:{PORT / Path(EXE).with_suffix(".pdb")}', f'/map:{BUILD / "jsrf.map"}', *hosts, *objs, *libs]
+            f'/out:{winpath(PORT / EXE)}', f'/pdb:{winpath(PORT / Path(EXE).with_suffix(".pdb"))}', f'/map:{winpath(BUILD / "jsrf.map")}', *hosts, *objs, *libs]
 
     def link(extra):
         rsp = BUILD / 'link.rsp'
         rsp.write_text('\n'.join(subprocess.list2cmdline([a]) for a in args + extra))
-        return run(env, ['link', '@' + str(rsp)], cwd=BUILD)
+        return run(env, ['link', '@' + winpath(rsp)], cwd=BUILD)
 
     stubs_obj = BUILD / 'autostubs.obj'
 
@@ -551,7 +663,7 @@ def main():
                 missing.add(m.group(1) or m.group(2))
         return missing
 
-    args.append(str(commons_obj(env)))
+    args.append(winpath(commons_obj(env)))
     # a first link writes the map the aliases are found in, whatever it misses
     r = link(['/force:unresolved'])
     missing = unresolved(r)
@@ -562,40 +674,50 @@ def main():
         missing = unresolved(r)
     if missing:
         src = write_stubs(missing)
-        a = run(env, ['ml64', '/nologo', '/c', '/Cx', f'/Fo{stubs_obj}', str(src)], cwd=BUILD)
+        a = run(env, ['ml64', '/nologo', '/c', '/Cx', f'/Fo{winpath(stubs_obj)}', winpath(src)], cwd=BUILD)
         if a.returncode:
-            sys.exit(a.stdout[-3000:])
-        r = link([str(stubs_obj)])
+            sys.exit((a.stdout + a.stderr)[-3000:])
+        r = link([winpath(stubs_obj)])
     (BUILD / 'link.log').write_text(r.stdout)
     (BUILD / 'stubbed.txt').write_text('\n'.join(sorted(missing)))
     if r.returncode:
-        print('\n'.join(r.stdout.splitlines()[-40:]))
+        print('\n'.join((r.stdout + r.stderr).splitlines()[-40:]))
         sys.exit(1)
     print(f'linked, {len(missing)} stubbed')
-    if EXE != 'jsrf.exe':
+    if EXE != 'jsrf.exe' or game_only:
         return
     version = (PORT / 'VERSION').read_text().strip()
-    numbers = (re.findall(r'\d+', version) + ['0', '0', '0'])[:3]
-    r = run(env, ['rc', '/nologo', *[f'/dV{i + 1}={n}' for i, n in enumerate(numbers)], f'/dVS="{version}"',
-                  f'/fo{BUILD / "launcher.res"}', str(PORT / 'launcher/launcher.rc')])
-    if r.returncode:
-        sys.exit(r.stdout[-3000:])
-    r = run(env, ['cl', '/nologo', '/O2', '/MT', '/EHsc', '/W3', '/std:c++20', '/DUNICODE', f'/DJET2_VERSION="{version}"', f'/Fo{BUILD / "launcher.obj"}',
-                  f'/Fe{PORT / "launcher.exe"}', str(PORT / 'launcher/launcher.cpp'), str(BUILD / 'launcher.res'), '/link', '/subsystem:windows',
-                  '/manifest:embed', 'user32.lib', 'gdi32.lib', 'wininet.lib'])
-    if r.returncode:
-        sys.exit(r.stdout[-3000:])
+    launcher_exe = PORT / 'launcher.exe'
+    launcher_inputs = [PORT / 'launcher/launcher.cpp', PORT / 'launcher/launcher.rc', PORT / 'VERSION', HOST / 'pads.h', HOST / 'musiccache.h']
+    launcher_mtime = max(p.stat().st_mtime for p in launcher_inputs if p.exists())
+    if not launcher_exe.exists() or launcher_exe.stat().st_mtime < launcher_mtime:
+        numbers = (re.findall(r'\d+', version) + ['0', '0', '0'])[:3]
+        r = run(env, ['rc', '/nologo', *[f'/dV{i + 1}={n}' for i, n in enumerate(numbers)], f'/dVS="{version}"',
+                      f'/fo{winpath(BUILD / "launcher.res")}', winpath(PORT / 'launcher/launcher.rc')])
+        if r.returncode:
+            sys.exit((r.stdout + r.stderr)[-3000:])
+        r = run(env, ['cl', '/nologo', '/O2', '/MT', '/EHsc', '/W3', '/std:c++20', '/DUNICODE', f'/DJET2_VERSION="{version}"', f'/Fo{winpath(BUILD / "launcher.obj")}',
+                      f'/Fe{winpath(launcher_exe)}', winpath(PORT / 'launcher/launcher.cpp'), winpath(BUILD / 'launcher.res'), '/link', '/subsystem:windows',
+                      '/manifest:embed', 'user32.lib', 'gdi32.lib', 'wininet.lib'])
+        if r.returncode:
+            sys.exit((r.stdout + r.stderr)[-3000:])
     # jet2-server.exe: the online world's server (server/server.cpp), here to test with (tools/nettest.py --roam); on
     # Linux, server/setup.sh builds it from the same files
-    (BUILD / 'server').mkdir(exist_ok=True)
-    r = run(env, ['cl', '/nologo', '/O2', '/MT', '/EHsc', '/W3', '/std:c++20', f'/Fo{BUILD / "server"}\\', f'/Fe{PORT / "jet2-server.exe"}',
-                  str(PORT / 'server/server.cpp'), str(HOST / 'monocypher.cpp')])
-    if r.returncode:
-        sys.exit(r.stdout[-3000:])
+    server_exe = PORT / 'jet2-server.exe'
+    server_inputs = [PORT / 'server/server.cpp', HOST / 'monocypher.cpp', HOST / 'monocypher.h', HOST / 'netwire.h']
+    server_mtime = max(p.stat().st_mtime for p in server_inputs if p.exists())
+    if not server_exe.exists() or server_exe.stat().st_mtime < server_mtime:
+        (BUILD / 'server').mkdir(exist_ok=True)
+        r = run(env, ['cl', '/nologo', '/O2', '/MT', '/EHsc', '/W3', '/std:c++20', f'/Fo{winpath(BUILD / "server")}\\', f'/Fe{winpath(server_exe)}',
+                      winpath(PORT / 'server/server.cpp'), winpath(HOST / 'monocypher.cpp')])
+        if r.returncode:
+            sys.exit((r.stdout + r.stderr)[-3000:])
     # Vulkan's runtime HLSL compiler (Microsoft's DXC, HLSL to SPIR-V), loaded beside jsrf.exe
-    shutil.copy2(DXC / 'bin/x64/dxcompiler.dll', PORT / 'dxcompiler.dll')
+    if not (PORT / 'dxcompiler.dll').exists():
+        shutil.copyfile(DXC / 'bin/x64/dxcompiler.dll', PORT / 'dxcompiler.dll')
     # DLAA's network (NVIDIA's DLSS), loaded beside jsrf.exe by the library linked into it
-    shutil.copy2(DLSS / 'lib/Windows_x86_64/rel/nvngx_dlss.dll', PORT / 'nvngx_dlss.dll')
+    if not (PORT / 'nvngx_dlss.dll').exists():
+        shutil.copyfile(DLSS / 'lib/Windows_x86_64/rel/nvngx_dlss.dll', PORT / 'nvngx_dlss.dll')
 
 
 if __name__ == '__main__':
